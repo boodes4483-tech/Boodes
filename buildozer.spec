@@ -22,7 +22,6 @@ android.ndk = 25b
 android.archs = arm64-v8a
 android.accept_sdk_license = True
 
-android.add_src = android_src
 android.permissions = USE_BIOMETRIC
 
 [buildozer]
