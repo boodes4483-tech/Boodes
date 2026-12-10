@@ -1,1648 +1,793 @@
-import glob
-import os
-import shutil
-import sqlite3
+# -*- coding: utf-8 -*-
+"""Boodes 2.0 - USD/EUR, offline SQLite, Arabic Kivy UI with keyboard and base-cashbox support."""
+import os, glob, sqlite3, shutil
+from contextlib import contextmanager
 from datetime import datetime
+
 from kivy.app import App
 from kivy.core.text import LabelBase
 from kivy.core.window import Window
 from kivy.metrics import dp, sp
-from kivy.graphics import Color, Rectangle
+from kivy.clock import Clock
+from kivy.graphics import Color, Rectangle, RoundedRectangle, Ellipse, Line
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.label import Label
+from kivy.uix.image import Image
 from kivy.uix.button import Button
+from kivy.uix.widget import Widget
 from kivy.uix.textinput import TextInput
 from kivy.uix.popup import Popup
 from kivy.uix.spinner import Spinner, SpinnerOption
-import arabic_reshaper
-from bidi.algorithm import get_display
+
+try:
+    import arabic_reshaper
+    from bidi.algorithm import get_display
+    def ar(s):
+        try: return get_display(arabic_reshaper.reshape(str(s)))
+        except Exception: return str(s)
+except Exception:
+    def ar(s): return str(s)
 
 try:
     from openpyxl import Workbook
-    from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
-    OPENPYXL_AVAILABLE = True
-except ImportError:
-    OPENPYXL_AVAILABLE = False
+    from openpyxl.styles import Font, PatternFill, Alignment
+except Exception:
+    Workbook = None
 
-# =========================================================
-# إعدادات التصميم والخط
-# =========================================================
-BASE_DIR = (
-    os.path.dirname(os.path.abspath(__file__))
-    if "__file__" in globals()
-    else os.getcwd()
-)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+NAVY=(.10,.16,.11,1); GREEN=(.18,.39,.25,1); GOLD=(.72,.56,.24,1)
+LIGHT=(.97,.95,.88,1); WHITE=(1,.99,.94,1); DARK=(.16,.18,.13,1)
+SILVER=(.91,.88,.78,1); RED=(.66,.22,.18,1); GRAY=(.43,.45,.38,1)
+CURRENCIES=('USD','EUR')
 
-FONT_CANDIDATES = []
-for pattern in [
-    os.path.join(BASE_DIR, "*.ttf"),
-    "/storage/emulated/0/Download/*.ttf",
-    "/sdcard/Download/*.ttf",
-]:
-    FONT_CANDIDATES.extend(glob.glob(pattern))
+def stamp(): return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
-ARABIC_FONT = None
-USED_FONT_FILE = None
-
-for candidate in FONT_CANDIDATES:
-    if os.path.isfile(candidate) and os.path.getsize(candidate) > 1024:
+FONT=None
+for pattern in (os.path.join(BASE_DIR,'*.ttf'), '/storage/emulated/0/Download/*.ttf','/sdcard/Download/*.ttf'):
+    for path in glob.glob(pattern):
         try:
-            LabelBase.register(name="Arabic", fn_regular=candidate)
-            ARABIC_FONT = "Arabic"
-            USED_FONT_FILE = candidate
-            break
-        except Exception:
-            pass
-
-NAVY = (0.055, 0.105, 0.19, 1)
-BLUE = (0.12, 0.22, 0.36, 1)
-SILVER = (0.78, 0.82, 0.88, 1)
-LIGHT = (0.94, 0.96, 0.98, 1)
-WHITE = (1, 1, 1, 1)
-DARK = (0.12, 0.16, 0.23, 1)
-GREEN = (0.12, 0.48, 0.34, 1)
-RED = (0.68, 0.20, 0.20, 1)
-GRAY = (0.42, 0.47, 0.54, 1)
-ORANGE = (0.85, 0.47, 0.15, 1)
-
-CURRENCIES = ["USD", "SYP", "EUR"]
-# Keep the legacy debt label only so historical records remain readable.
-KINDS = {"debt": "دين سابق", "receipt": "سند قبض (إلى الصندوق)", "payment": "سند دفع (من الصندوق)"}
-ACTIVE_KINDS = {"receipt": KINDS["receipt"], "payment": KINDS["payment"]}
-KIND_KEYS = {v: k for k, v in KINDS.items()}
-
-CASH_EFFECTS = {
-    "none": "بدون تأثير على الصندوق",
-    "in": "قبض إلى الصندوق (+)",
-    "out": "دفع من الصندوق (-)",
-}
-
-PREFERRED_BACKUP_DIR = "/storage/emulated/0/Download/AccountingBackups"
-PREFERRED_EXPORT_DIR = "/storage/emulated/0/Download"
-
+            if os.path.getsize(path)>1024:
+                LabelBase.register(name='BoodesArabic', fn_regular=path); FONT='BoodesArabic'; break
+        except Exception: pass
+    if FONT: break
 
 class ArabicSpinnerOption(SpinnerOption):
+    def __init__(self, **kw):
+        kw.setdefault('font_name', FONT or 'Roboto'); kw.setdefault('font_size', sp(15))
+        super().__init__(**kw)
+
+class CashboxIcon(Widget):
+    """Vector cash-safe icon; drawn by Kivy so it does not depend on emoji fonts or image assets."""
     def __init__(self, **kwargs):
-        if ARABIC_FONT:
-            kwargs.setdefault("font_name", ARABIC_FONT)
-        kwargs.setdefault("font_size", sp(16))
         super().__init__(**kwargs)
+        self.bind(pos=self.redraw, size=self.redraw)
+        self.redraw()
+
+    def redraw(self, *_):
+        self.canvas.clear()
+        x, y = self.pos
+        w, h = self.size
+        if w <= 0 or h <= 0:
+            return
+        body = (x + w * .29, y + h * .12, w * .43, h * .76)
+        door = (x + w * .34, y + h * .19, w * .32, h * .62)
+        coin_d = min(w * .23, h * .46)
+        coin_x = x + w * .64
+        coin_y = y + h * .10
+        with self.canvas:
+            # Deep olive safe body with a gold outline.
+            Color(*NAVY)
+            RoundedRectangle(pos=body[:2], size=body[2:], radius=[dp(7)])
+            Color(*GOLD)
+            Line(rounded_rectangle=(body[0], body[1], body[2], body[3], dp(7)), width=dp(1.8))
+            # Safe door and central locking wheel.
+            Color(*GREEN)
+            RoundedRectangle(pos=door[:2], size=door[2:], radius=[dp(4)])
+            Color(*GOLD)
+            Line(rounded_rectangle=(door[0], door[1], door[2], door[3], dp(4)), width=dp(1.2))
+            Color(*GOLD)
+            Ellipse(pos=(x + w * .46, y + h * .43), size=(h * .16, h * .16))
+            Color(*NAVY)
+            Ellipse(pos=(x + w * .46 + h * .045, y + h * .43 + h * .045), size=(h * .07, h * .07))
+            # Gold coin in front of the safe.
+            Color(.91, .70, .20, 1)
+            Ellipse(pos=(coin_x, coin_y), size=(coin_d, coin_d))
+            Color(.48, .32, .08, 1)
+            Line(circle=(coin_x + coin_d / 2, coin_y + coin_d / 2, coin_d * .39), width=dp(1.2))
+            Line(points=[coin_x + coin_d * .50, coin_y + coin_d * .22,
+                         coin_x + coin_d * .50, coin_y + coin_d * .78], width=dp(1.5))
 
 
-def ar(value):
-    text = str(value)
-    if not ARABIC_FONT:
-        return text
-    try:
-        return get_display(arabic_reshaper.reshape(text))
-    except Exception:
-        return text
+class ArabicTextInput(TextInput):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._raw = ''
+        self._busy = False
+    def _display(self, value): return ar(value)
+    def insert_text(self, substring, from_undo=False):
+        if self._busy: return super().insert_text(substring, from_undo)
+        self._raw += substring
+        self._busy = True
+        try:
+            self.text = self._display(self._raw)
+            self.cursor = (len(self.text), 0)
+        finally: self._busy = False
+    def do_backspace(self, from_undo=False, mode='bkspc'):
+        if self._busy: return super().do_backspace(from_undo, mode)
+        if self._raw: self._raw = self._raw[:-1]
+        self._busy = True
+        try: self.text = self._display(self._raw)
+        finally: self._busy = False
+    def raw_text(self): return self._raw if self._raw else self.text
+    def set_raw_text(self, value):
+        self._raw=str(value or '')
+        self._busy=True
+        try: self.text=self._display(self._raw)
+        finally: self._busy=False
 
+class NumericTextInput(TextInput):
+    """Accept English and Arabic-Indic digits only; store/display normalized ASCII digits."""
+    _arabic_digits = str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789')
 
-def now_text():
-    return datetime.now().strftime("%Y-%m-%d %H:%M")
+    @classmethod
+    def normalize(cls, value):
+        value = str(value or '').translate(cls._arabic_digits).replace('٫', '.')
+        # Do not silently accept Persian digits or unrelated characters.
+        return ''.join(ch for ch in value if ch in '0123456789.')
 
+    def insert_text(self, substring, from_undo=False):
+        normalized = self.normalize(substring)
+        if normalized:
+            return super().insert_text(normalized, from_undo=from_undo)
 
-class AccountingApp(App):
+class BoodesApp(App):
     def build(self):
-        Window.clearcolor = LIGHT
+        Window.clearcolor=LIGHT
+        # Android: keep the focused input above the soft keyboard.
+        Window.softinput_mode='below_target'
         os.makedirs(self.user_data_dir, exist_ok=True)
-        self.backup_dir = self._resolve_writable_dir(
-            PREFERRED_BACKUP_DIR, os.path.join(self.user_data_dir, "backups")
-        )
-        self.export_dir = self._resolve_writable_dir(
-            PREFERRED_EXPORT_DIR, os.path.join(self.user_data_dir, "exports")
-        )
-        self.db_path = os.path.join(self.user_data_dir, "accounting.db")
-        self.init_database()
-
-        self.root_box = BoxLayout(
-            orientation="vertical", spacing=dp(6), padding=dp(8)
-        )
-        self.set_background(self.root_box, LIGHT)
-        self.home()
-
-        if not ARABIC_FONT:
-            self.message(
-                "لم يتم العثور على أي ملف خط .ttf صالح.\n"
-                "ضع ملف خط عربي بصيغة .ttf في Download أو بجانب الكود."
-            )
-
+        # Independent database: old experimental data is deliberately not imported.
+        self.dark_mode=False
+        self.db_path=os.path.join(self.user_data_dir,'boodes_clean_v2.db')
+        self.backup_dir='/storage/emulated/0/Download/AccountingBackups'
+        self.export_dir='/storage/emulated/0/Download'
+        self.init_db()
+        self.root_box=BoxLayout(orientation='vertical', spacing=dp(6), padding=dp(8))
+        self.set_bg(self.root_box,LIGHT); self.home()
         return self.root_box
 
-    def _resolve_writable_dir(self, preferred, fallback):
-        for folder in (preferred, fallback):
-            try:
-                os.makedirs(folder, exist_ok=True)
-                test_file = os.path.join(folder, ".write_test")
-                with open(test_file, "w", encoding="utf-8") as f:
-                    f.write("ok")
-                os.remove(test_file)
-                return folder
-            except Exception:
-                continue
-        return self.user_data_dir
-
-    def _font_kwargs(self, extra=None):
-        kw = dict(extra or {})
-        if ARABIC_FONT:
-            kw["font_name"] = ARABIC_FONT
-        return kw
-
-    # -----------------------------------------------------
-    # قاعدة البيانات والترقية الآمنة للأعمدة
-    # -----------------------------------------------------
     def connect(self):
-        db = sqlite3.connect(self.db_path)
-        db.execute("PRAGMA foreign_keys=ON")
+        db=sqlite3.connect(self.db_path, timeout=20)
+        db.execute('PRAGMA foreign_keys=ON'); db.execute('PRAGMA journal_mode=WAL')
         return db
 
-    def init_database(self):
-        db = self.connect()
-        cur = db.cursor()
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS customers (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                phone TEXT
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS transactions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                customer_id INTEGER NOT NULL,
-                kind TEXT NOT NULL,
-                amount REAL NOT NULL,
-                currency TEXT NOT NULL,
-                note TEXT,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY(customer_id) REFERENCES customers(id)
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS transfers (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                customer1 INTEGER NOT NULL,
-                customer2 INTEGER NOT NULL,
-                amount REAL NOT NULL,
-                currency TEXT NOT NULL,
-                amount1 REAL,
-                currency1 TEXT,
-                amount2 REAL,
-                currency2 TEXT,
-                fee1 REAL DEFAULT 0,
-                fee1_direction TEXT DEFAULT 'عليه',
-                fee2 REAL DEFAULT 0,
-                fee2_direction TEXT DEFAULT 'عليه',
-                note TEXT,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY(customer1) REFERENCES customers(id),
-                FOREIGN KEY(customer2) REFERENCES customers(id)
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS extra_debts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                person TEXT NOT NULL,
-                customer_id INTEGER,
-                amount REAL NOT NULL,
-                currency TEXT NOT NULL,
-                direction TEXT NOT NULL,
-                cash_effect TEXT DEFAULT 'none',
-                note TEXT,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY(customer_id) REFERENCES customers(id)
-            )
-        """)
+    @contextmanager
+    def db_session(self):
+        db=self.connect()
+        try:
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
-        t_cols = {r[1] for r in cur.execute("PRAGMA table_info(transfers)").fetchall()}
-        for col, ctype in [
-            ("amount1", "REAL"),
-            ("currency1", "TEXT"),
-            ("amount2", "REAL"),
-            ("currency2", "TEXT"),
-        ]:
-            if col not in t_cols:
-                cur.execute(f"ALTER TABLE transfers ADD COLUMN {col} {ctype}")
+    def init_db(self):
+        db=self.connect(); c=db.cursor()
+        c.executescript('''
+        CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS entries(
+          id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id),
+          kind TEXT NOT NULL CHECK(kind IN ('قبض','دفع')),
+          amount REAL NOT NULL CHECK(amount>0), currency TEXT NOT NULL CHECK(currency IN ('USD','EUR')),
+          note TEXT DEFAULT '', created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS customer_transfers(
+          id INTEGER PRIMARY KEY, sender_id INTEGER NOT NULL REFERENCES customers(id),
+          receiver_id INTEGER NOT NULL REFERENCES customers(id), sender_amount REAL NOT NULL CHECK(sender_amount>0),
+          sender_currency TEXT NOT NULL CHECK(sender_currency IN ('USD','EUR')),
+          receiver_amount REAL NOT NULL CHECK(receiver_amount>0), receiver_currency TEXT NOT NULL CHECK(receiver_currency IN ('USD','EUR')),
+          fee_sender REAL NOT NULL DEFAULT 0, fee_receiver REAL NOT NULL DEFAULT 0,
+          fee_sender_direction TEXT NOT NULL DEFAULT 'عليه', fee_receiver_direction TEXT NOT NULL DEFAULT 'عليه',
+          rate REAL NOT NULL CHECK(rate>0), profit_usd REAL NOT NULL, note TEXT DEFAULT '', created_at TEXT NOT NULL,
+          CHECK(sender_id<>receiver_id));
+        CREATE TABLE IF NOT EXISTS internal_transfers(
+          id INTEGER PRIMARY KEY, sender_id INTEGER NOT NULL REFERENCES customers(id),
+          sender_amount REAL NOT NULL CHECK(sender_amount>0), sender_currency TEXT NOT NULL CHECK(sender_currency IN ('USD','EUR')),
+          delivery_amount REAL NOT NULL CHECK(delivery_amount>0), delivery_currency TEXT NOT NULL CHECK(delivery_currency IN ('USD','EUR')),
+          fee REAL NOT NULL DEFAULT 0, beneficiary TEXT NOT NULL, rate REAL NOT NULL CHECK(rate>0),
+          profit_usd REAL NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','delivered','cancelled')),
+          delivered_at TEXT, note TEXT DEFAULT '', created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT OR IGNORE INTO settings(key,value) VALUES('eur_usd','1.10');
+        CREATE INDEX IF NOT EXISTS idx_entries_customer ON entries(customer_id,currency);
+        CREATE INDEX IF NOT EXISTS idx_internal_status ON internal_transfers(status);
+        ''')
+        # Permanently remove the old opening-balance feature and its records.
+        # Rebuild legacy entries tables so only receipts and payments are allowed.
+        schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='entries'").fetchone()
+        if schema and ('افتتاحي لنا' in (schema[0] or '') or 'افتتاحي علينا' in (schema[0] or '')):
+            db.execute('DROP INDEX IF EXISTS idx_entries_customer')
+            db.execute('ALTER TABLE entries RENAME TO entries_legacy_opening')
+            db.execute("""CREATE TABLE entries(
+              id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id),
+              kind TEXT NOT NULL CHECK(kind IN ('قبض','دفع')),
+              amount REAL NOT NULL CHECK(amount>0), currency TEXT NOT NULL CHECK(currency IN ('USD','EUR')),
+              note TEXT DEFAULT '', created_at TEXT NOT NULL)""")
+            db.execute("""INSERT INTO entries(id,customer_id,kind,amount,currency,note,created_at)
+                         SELECT id,customer_id,kind,amount,currency,note,created_at
+                         FROM entries_legacy_opening WHERE kind IN ('قبض','دفع')""")
+            db.execute('DROP TABLE entries_legacy_opening')
+            db.execute('CREATE INDEX idx_entries_customer ON entries(customer_id,currency)')
+        db.commit(); db.close()
 
-        cur.execute("""
-            UPDATE transfers
-            SET amount1 = COALESCE(amount1, amount),
-                currency1 = COALESCE(currency1, currency),
-                amount2 = COALESCE(amount2, amount),
-                currency2 = COALESCE(currency2, currency)
-        """)
+    def rate(self):
+        with self.db_session() as db:
+            row=db.execute("SELECT value FROM settings WHERE key='eur_usd'").fetchone()
+        try: v=float(row[0]); return v if v>0 else 1.10
+        except Exception: return 1.10
 
-        d_cols = {r[1] for r in cur.execute("PRAGMA table_info(extra_debts)").fetchall()}
-        if "customer_id" not in d_cols:
-            cur.execute("ALTER TABLE extra_debts ADD COLUMN customer_id INTEGER")
-        if "cash_effect" not in d_cols:
-            cur.execute("ALTER TABLE extra_debts ADD COLUMN cash_effect TEXT DEFAULT 'none'")
+    @staticmethod
+    def usd(amount,currency,rate): return float(amount) if currency=='USD' else float(amount)*float(rate)
 
-        db.commit()
-        db.close()
+    def set_bg(self,w,color):
+        with w.canvas.before:
+            Color(*color); rect=Rectangle(pos=w.pos,size=w.size)
+        w.bind(pos=lambda o,v:setattr(rect,'pos',v), size=lambda o,v:setattr(rect,'size',v))
 
-    # -----------------------------------------------------
-    # عناصر الواجهة
-    # -----------------------------------------------------
-    def set_background(self, widget, color):
-        with widget.canvas.before:
-            Color(*color)
-            rect = Rectangle(pos=widget.pos, size=widget.size)
-        widget.bind(
-            pos=lambda obj, value: setattr(rect, "pos", value),
-            size=lambda obj, value: setattr(rect, "size", value),
-        )
-
-    def label(self, text, size=17, color=DARK, height=dp(42)):
-        lbl = Label(
-            text=ar(text),
-            font_size=sp(size),
-            color=color,
-            size_hint_y=None,
-            height=height,
-            halign="center",
-            valign="middle",
-            **self._font_kwargs(),
-        )
-        lbl.bind(size=lambda obj, value: setattr(obj, "text_size", value))
-        return lbl
-
-    def button(self, text, callback, color=SILVER, text_color=NAVY, height=dp(56)):
-        btn = Button(
-            text=ar(text),
-            font_size=sp(16),
-            color=text_color,
-            background_normal="",
-            background_down="",
-            background_color=color,
-            size_hint_y=None,
-            height=height,
-            **self._font_kwargs(),
-        )
-        btn.bind(on_press=callback)
-        return btn
-
-    def input_field(self, hint, number=False):
-        return TextInput(
-            hint_text=ar(hint),
-            multiline=False,
-            input_filter="float" if number else None,
-            font_size=sp(17),
-            size_hint_y=None,
-            height=dp(50),
-            foreground_color=NAVY,
-            background_normal="",
-            background_active="",
-            background_color=WHITE,
-            cursor_color=NAVY,
-            hint_text_color=GRAY,
-            padding=[dp(12), dp(12)],
-            halign="right",
-            **self._font_kwargs(),
-        )
-
-    def clear(self):
-        self.root_box.clear_widgets()
-
-    def header(self, title, back=True):
-        bar = BoxLayout(
-            size_hint_y=None, height=dp(58), spacing=dp(8), padding=[dp(8), dp(6)]
-        )
-        self.set_background(bar, NAVY)
-        bar.add_widget(self.label(title, 20, WHITE, dp(46)))
-        if back:
-            b = self.button("الرئيسية", lambda x: self.home(), SILVER, NAVY, dp(44))
-            b.size_hint_x = None
-            b.width = dp(105)
-            bar.add_widget(b)
+    def fk(self): return {'font_name':FONT} if FONT else {}
+    def label(self,text,size=16,color=DARK,height=dp(40)):
+        x=Label(text=ar(text),font_size=sp(size),color=color,size_hint_y=None,height=height,
+                halign='center',valign='middle',**self.fk())
+        x.bind(size=lambda o,v:setattr(o,'text_size',v)); return x
+    def button(self,text,cb,color=SILVER,tc=NAVY,height=dp(52)):
+        b=Button(text=ar(text),font_size=sp(16),color=tc,background_normal='',background_down='',
+                 background_color=color,size_hint_y=None,height=height,**self.fk())
+        b.bind(on_press=cb); return b
+    def field(self,hint,number=False):
+        if number:
+            return NumericTextInput(hint_text=ar(hint),multiline=False,
+                font_size=sp(17),size_hint_y=None,height=dp(48),foreground_color=DARK,
+                background_normal='',background_active='',background_color=WHITE,cursor_color=NAVY,
+                hint_text_color=GRAY,padding=[dp(10),dp(10)],halign='right',**self.fk())
+        cls=ArabicTextInput if FONT else TextInput
+        return cls(hint_text=ar(hint),multiline=False,
+            font_size=sp(17),size_hint_y=None,height=dp(48),foreground_color=DARK,
+            background_normal='',background_active='',background_color=WHITE,cursor_color=NAVY,
+            hint_text_color=GRAY,padding=[dp(10),dp(10)],halign='right',**self.fk())
+    @staticmethod
+    def value(field):
+        if isinstance(field, NumericTextInput):
+            return field.normalize(field.text)
+        return field.raw_text() if isinstance(field,ArabicTextInput) else field.text
+    def spin(self,value='USD',values=CURRENCIES):
+        return Spinner(text=value,values=values,option_cls=ArabicSpinnerOption,size_hint_y=None,
+                       height=dp(44),font_size=sp(16),color=NAVY,**self.fk())
+    def clear(self): self.root_box.clear_widgets()
+    def header(self,title):
+        bar=BoxLayout(size_hint_y=None,height=dp(54),spacing=dp(6),padding=dp(5)); self.set_bg(bar,NAVY)
+        bar.add_widget(self.label(title,19,WHITE,dp(42)))
+        bar.add_widget(self.button('الرئيسية',lambda *_:self.home(),SILVER,NAVY,dp(42)))
         self.root_box.add_widget(bar)
-
-    def page(self, title):
-        self.clear()
-        self.header(title)
-
-    def make_scroll(self):
-        scroll = ScrollView(do_scroll_x=False)
-        items = GridLayout(
-            cols=1, spacing=dp(6), padding=dp(2), size_hint_y=None
-        )
-        items.bind(minimum_height=items.setter("height"))
-        scroll.add_widget(items)
-        return scroll, items
-
-    def popup(self, content, height=0.7):
-        wrapper = BoxLayout(orientation="vertical", padding=dp(6))
-        self.set_background(wrapper, LIGHT)
-        wrapper.add_widget(content)
-        p = Popup(
-            title="",
-            content=wrapper,
-            size_hint=(0.94, height),
-            background_color=WHITE,
-            separator_color=SILVER,
-            auto_dismiss=True,
-        )
+    def page(self,title): self.clear(); self.header(title)
+    def scroll(self):
+        s=ScrollView(do_scroll_x=False); g=GridLayout(cols=1,spacing=dp(5),padding=dp(3),size_hint_y=None)
+        g.bind(minimum_height=g.setter('height')); s.add_widget(g); return s,g
+    def popup(self,content,h=.88):
+        # Make ordinary forms scrollable; nested form scroll areas keep their own
+        # scrolling. Focused inputs are scrolled into view automatically.
+        self.set_bg(content, WHITE)
+        scrolls=[]
+        def collect(widget):
+            if isinstance(widget, ScrollView):
+                scrolls.append(widget)
+            for child in widget.children:
+                collect(child)
+        collect(content)
+        if not any(isinstance(child, ScrollView) for child in content.children):
+            content.size_hint_y=None
+            content.bind(minimum_height=content.setter('height'))
+            viewport=ScrollView(do_scroll_x=False, bar_width=dp(4),
+                                scroll_type=['bars','content'])
+            viewport.add_widget(content)
+            popup_content=viewport
+            scrolls.append(viewport)
+        else:
+            popup_content=content
+        def bind_focus(widget):
+            if isinstance(widget, TextInput):
+                parent=widget.parent
+                while parent is not None and not isinstance(parent, ScrollView):
+                    parent=parent.parent
+                if parent is not None:
+                    widget.bind(focus=lambda field, focused, sv=parent:
+                                Clock.schedule_once(lambda _dt: sv.scroll_to(field, padding=dp(12), animate=False), .12) if focused else None)
+            for child in widget.children:
+                bind_focus(child)
+        bind_focus(content)
+        p=Popup(title='',content=popup_content,size_hint=(.95,min(h,.88)),
+                background='atlas://data/images/defaulttheme/modalview-background',
+                background_color=WHITE,separator_color=GOLD,
+                auto_dismiss=False)
         p.open()
         return p
 
-    def message(self, text):
-        box = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(10))
-        box.add_widget(self.label(text, 17, NAVY, dp(80)))
-        p = self.popup(box, 0.36)
-        box.add_widget(self.button("حسناً", lambda x: p.dismiss(), NAVY, WHITE, dp(48)))
+    def msg(self,text):
+        box=BoxLayout(orientation='vertical',padding=dp(12),spacing=dp(8))
+        box.add_widget(self.label(text,17,DARK,dp(82)))
+        popup_ref={'value':None}
+        ok=self.button('حسناً',lambda *_:popup_ref['value'].dismiss(),GREEN,WHITE,dp(48))
+        box.add_widget(ok)
+        popup_ref['value']=self.popup(box,.36)
 
-    def confirm(self, text, yes_callback):
-        box = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(10))
-        box.add_widget(self.label(text, 17, RED, dp(80)))
-        p = self.popup(box, 0.38)
-        row = BoxLayout(spacing=dp(8), size_hint_y=None, height=dp(50))
-        row.add_widget(
-            self.button(
-                "نعم", lambda x: (p.dismiss(), yes_callback()), RED, WHITE, dp(48)
-            )
-        )
-        row.add_widget(self.button("إلغاء", lambda x: p.dismiss(), height=dp(48)))
+    def confirm(self,text,yes):
+        box=BoxLayout(orientation='vertical',padding=dp(12),spacing=dp(10))
+        box.add_widget(self.label(text,17,DARK,dp(78)))
+        row=BoxLayout(spacing=dp(8),size_hint_y=None,height=dp(50))
+        popup_ref={'value':None}
+        def accept(*_):
+            popup_ref['value'].dismiss()
+            yes()
+        row.add_widget(self.button('تأكيد',accept,RED,WHITE,dp(48)))
+        row.add_widget(self.button('إلغاء',lambda *_:popup_ref['value'].dismiss(),SILVER,NAVY,dp(48)))
         box.add_widget(row)
-
-    def currency_spinner(self, value="USD"):
-        curr = value if value in CURRENCIES else "USD"
-        return Spinner(
-            text=curr,
-            values=CURRENCIES,
-            option_cls=ArabicSpinnerOption,
-            size_hint_y=None,
-            height=dp(46),
-            font_size=sp(16),
-            color=NAVY,
-            **self._font_kwargs(),
-        )
-
-    # -----------------------------------------------------
-    # الصفحة الرئيسية
-    # -----------------------------------------------------
-    def home(self, instance=None):
-        self.clear()
-        top = BoxLayout(
-            orientation="vertical", size_hint_y=None, height=dp(92),
-            padding=dp(8), spacing=dp(2),
-        )
-        self.set_background(top, NAVY)
-        top.add_widget(self.label("نظام المحاسبة", 25, WHITE, dp(48)))
-        top.add_widget(self.label("إدارة الحسابات والعملاء", 14, SILVER, dp(26)))
-        self.root_box.add_widget(top)
-        self.root_box.add_widget(self.label("لوحة التحكم", 18, NAVY, dp(38)))
-
-        cash = self.button("الصندوق", self.cashbox, GREEN, WHITE, dp(82))
-        cash.size_hint_x = 1
-        self.root_box.add_widget(cash)
-
-        scroll = ScrollView(do_scroll_x=False)
-        grid = GridLayout(cols=2, spacing=dp(9), padding=dp(4), size_hint_y=None)
-        grid.bind(minimum_height=grid.setter("height"))
-        items = [
-            ("العملاء", self.customers_page),
-            ("سند قبض", lambda x: self.choose_customer("receipt")),
-            ("سند دفع", lambda x: self.choose_customer("payment")),
-            ("تحويل بين العملاء", self.transfer_form),
-            ("التقارير", self.reports),
-            ("تصدير Excel", self.export_excel),
-            ("نسخ احتياطي", self.backup_database),
-            ("استعادة نسخة", self.restore_page),
-        ]
-        for title, action in items:
-            grid.add_widget(self.button(title, action, SILVER, NAVY, dp(58)))
-        scroll.add_widget(grid)
-        self.root_box.add_widget(scroll)
-
-    # -----------------------------------------------------
-    # نسخ احتياطي واستعادة
-    # -----------------------------------------------------
-    def backup_database(self, instance=None):
-        try:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            dest = os.path.join(self.backup_dir, f"accounting_{timestamp}.db")
-            shutil.copy2(self.db_path, dest)
-            self.message("تم إنشاء نسخة احتياطية بنجاح\n" + dest)
-        except Exception as e:
-            self.message("فشل النسخ الاحتياطي:\n" + str(e))
-
-    def restore_page(self, instance=None):
-        self.page("استعادة نسخة احتياطية")
-        self.root_box.add_widget(
-            self.label(
-                "اختر نسخة لاستعادتها (سيتم استبدال البيانات الحالية)", 15, RED, dp(50)
-            )
-        )
-        scroll, items = self.make_scroll()
-        try:
-            files = [f for f in os.listdir(self.backup_dir) if f.endswith(".db")]
-            files.sort(reverse=True)
-        except Exception:
-            files = []
-
-        if not files:
-            items.add_widget(self.label("لا توجد نسخ احتياطية", 16))
-        else:
-            for f in files[:20]:
-                path = os.path.join(self.backup_dir, f)
-                items.add_widget(
-                    self.button(
-                        f, lambda x, p=path: self.confirm_restore(p), WHITE, NAVY, dp(54)
-                    )
-                )
-        self.root_box.add_widget(scroll)
-
-    def confirm_restore(self, path):
-        def do_restore():
-            try:
-                shutil.copy2(path, self.db_path)
-                self.message("تمت الاستعادة بنجاح")
-                self.home()
-            except Exception as e:
-                self.message("فشلت الاستعادة:\n" + str(e))
-
-        self.confirm(
-            "هل أنت متأكد من استعادة هذه النسخة؟\nسيتم استبدال جميع البيانات الحالية.",
-            do_restore,
-        )
-
-    # -----------------------------------------------------
-    # تصدير إلى Excel
-    # -----------------------------------------------------
-    def export_excel(self, instance=None):
-        if not OPENPYXL_AVAILABLE:
-            self.message("مكتبة openpyxl غير مثبتة.\nافتح Pip وثبت: openpyxl")
-            return
-        try:
-            wb = Workbook()
-            header_fill = PatternFill("solid", fgColor="0E1A30")
-            header_font = Font(bold=True, color="FFFFFF", size=12)
-            thin = Border(
-                left=Side(style="thin"),
-                right=Side(style="thin"),
-                top=Side(style="thin"),
-                bottom=Side(style="thin"),
-            )
-
-            def style_header(ws, cols):
-                for col in range(1, cols + 1):
-                    cell = ws.cell(1, col)
-                    cell.fill = header_fill
-                    cell.font = header_font
-                    cell.alignment = Alignment(horizontal="center")
-                    cell.border = thin
-
-            db = self.connect()
-
-            ws = wb.active
-            ws.title = "العملاء"
-            headers = ["الرقم", "الاسم", "الهاتف", "USD", "SYP", "EUR"]
-            ws.append(headers)
-            style_header(ws, len(headers))
-            customers = db.execute(
-                "SELECT id, name, phone FROM customers ORDER BY name"
-            ).fetchall()
-            for cid, name, phone in customers:
-                ws.append([
-                    cid,
-                    name,
-                    phone or "",
-                    round(self.balance(cid, "USD", db), 2),
-                    round(self.balance(cid, "SYP", db), 2),
-                    round(self.balance(cid, "EUR", db), 2),
-                ])
-
-            ws2 = wb.create_sheet("الحركات")
-            headers2 = ["الرقم", "العميل", "النوع", "المبلغ", "العملة", "البيان", "التاريخ"]
-            ws2.append(headers2)
-            style_header(ws2, len(headers2))
-            for r in db.execute("""
-                SELECT t.id, c.name, t.kind, t.amount, t.currency, t.note, t.created_at
-                FROM transactions t
-                LEFT JOIN customers c ON c.id = t.customer_id
-                ORDER BY t.id DESC
-            """).fetchall():
-                ws2.append([r[0], r[1] or "", KINDS.get(r[2], r[2]), r[3], r[4], r[5] or "", r[6]])
-
-            ws3 = wb.create_sheet("التحويلات")
-            headers3 = [
-                "الرقم", "المحوّل", "مبلغ المحوّل", "عملة المحوّل",
-                "المستفيد", "مبلغ المستفيد", "عملة المستفيد",
-                "أجور المحوّل", "اتجاه أجور المحوّل",
-                "أجور المستفيد", "اتجاه أجور المستفيد",
-                "ملاحظات", "التاريخ",
-            ]
-            ws3.append(headers3)
-            style_header(ws3, len(headers3))
-            for r in db.execute("""
-                SELECT t.id, c1.name, COALESCE(t.amount1, t.amount), COALESCE(t.currency1, t.currency),
-                       c2.name, COALESCE(t.amount2, t.amount), COALESCE(t.currency2, t.currency),
-                       t.fee1, t.fee1_direction, t.fee2, t.fee2_direction, t.note, t.created_at
-                FROM transfers t
-                LEFT JOIN customers c1 ON c1.id = t.customer1
-                LEFT JOIN customers c2 ON c2.id = t.customer2
-                ORDER BY t.id DESC
-            """).fetchall():
-                ws3.append(list(r))
-
-            ws4 = wb.create_sheet("الديون المتفرقة")
-            headers4 = ["الرقم", "الشخص", "العميل المرتبط", "المبلغ", "العملة", "الاتجاه", "أثر الصندوق", "ملاحظات", "التاريخ"]
-            ws4.append(headers4)
-            style_header(ws4, len(headers4))
-            for r in db.execute("""
-                SELECT d.id, d.person, c.name, d.amount, d.currency, d.direction, d.cash_effect, d.note, d.created_at
-                FROM extra_debts d
-                LEFT JOIN customers c ON c.id = d.customer_id
-                ORDER BY d.id DESC
-            """).fetchall():
-                ws4.append([
-                    r[0], r[1], r[2] or "", r[3], r[4], r[5],
-                    CASH_EFFECTS.get(r[6], r[6]), r[7] or "", r[8]
-                ])
-
-            ws5 = wb.create_sheet("الصندوق")
-            ws5.append(["العملة", "المقبوض (+)", "المدفوع (-)", "رصيد الصندوق"])
-            style_header(ws5, 4)
-            for currency in CURRENCIES:
-                received, paid = self.cashbox_totals(currency, db)
-                ws5.append([currency, received, paid, received - paid])
-
-            db.close()
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            path = os.path.join(self.export_dir, f"تقرير_محاسبة_{timestamp}.xlsx")
-            wb.save(path)
-            self.message("تم تصدير التقرير بنجاح\n" + path)
-        except Exception as e:
-            self.message("فشل التصدير:\n" + str(e))
-
-    # -----------------------------------------------------
-    # العملاء
-    # -----------------------------------------------------
-    def customers_page(self, instance=None):
-        self.page("قائمة العملاء")
-        self.root_box.add_widget(
-            self.button("إضافة عميل جديد", self.add_customer, GREEN, WHITE, dp(52))
-        )
-        search = self.input_field("ابحث عن اسم العميل")
-        self.root_box.add_widget(search)
-        scroll, items = self.make_scroll()
-        self.root_box.add_widget(scroll)
-
-        def refresh(term=""):
-            items.clear_widgets()
-            db = self.connect()
-            rows = db.execute("""
-                SELECT id, name, phone FROM customers WHERE name LIKE ? ORDER BY name
-            """, ("%" + term + "%",)).fetchall()
-            db.close()
-            if not rows:
-                items.add_widget(self.label("لا يوجد عملاء", 16))
-            for cid, name, phone in rows:
-                caption = name + ((" - " + phone) if phone else "")
-                items.add_widget(
-                    self.button(
-                        caption,
-                        lambda x, customer_id=cid: self.customer_details(customer_id),
-                        WHITE,
-                        NAVY,
-                        dp(56),
-                    )
-                )
-
-        search.bind(text=lambda obj, value: refresh(value))
-        refresh()
-
-    def add_customer(self, instance=None, customer_id=None):
-        editing = customer_id is not None
-        box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
-        box.add_widget(
-            self.label("تعديل بيانات العميل" if editing else "إضافة عميل جديد", 20, NAVY)
-        )
-        name = self.input_field("اسم العميل")
-        phone = self.input_field("رقم الهاتف")
-        if editing:
-            db = self.connect()
-            row = db.execute(
-                "SELECT name, phone FROM customers WHERE id=?", (customer_id,)
-            ).fetchone()
-            db.close()
-            if row:
-                name.text, phone.text = row[0], row[1] or ""
-        box.add_widget(name)
-        box.add_widget(phone)
-
-        def save(btn):
-            if not name.text.strip():
-                self.message("يرجى إدخال اسم العميل")
-                return
-            db = self.connect()
-            if editing:
-                db.execute(
-                    "UPDATE customers SET name=?, phone=? WHERE id=?",
-                    (name.text.strip(), phone.text.strip(), customer_id),
-                )
-            else:
-                db.execute(
-                    "INSERT INTO customers(name, phone) VALUES(?, ?)",
-                    (name.text.strip(), phone.text.strip()),
-                )
-            db.commit()
-            db.close()
-            p.dismiss()
-            self.customers_page()
-            self.message("تم حفظ بيانات العميل")
-
-        box.add_widget(self.button("حفظ", save, GREEN, WHITE, dp(50)))
-        p = self.popup(box, 0.5)
-
-    # -----------------------------------------------------
-    # حساب الرصيد والصندوق
-    # -----------------------------------------------------
-    def balance(self, cid, currency, conn=None):
-        owns_conn = conn is None
-        db = conn or self.connect()
-
-        # 1. الرصيد المستحق على العميل: الدين السابق + الدفع - القبض.
-        rows = db.execute("""
-            SELECT kind, COALESCE(SUM(amount), 0)
-            FROM transactions
-            WHERE customer_id=? AND currency=?
-            GROUP BY kind
-        """, (cid, currency)).fetchall()
-        totals = dict(rows)
-        result = (
-            (totals.get("debt", 0) or 0)
-            - (totals.get("receipt", 0) or 0)
-            + (totals.get("payment", 0) or 0)
-        )
-
-        # 2. التحويلات: المحوّل (customer1) عليه بعملته الأولى، والمستفيد (customer2) له بعملته الثانية
-        sent = db.execute("""
-            SELECT COALESCE(SUM(COALESCE(amount1, amount)), 0)
-            FROM transfers
-            WHERE customer1=? AND COALESCE(currency1, currency)=?
-        """, (cid, currency)).fetchone()[0] or 0
-
-        received = db.execute("""
-            SELECT COALESCE(SUM(COALESCE(amount2, amount)), 0)
-            FROM transfers
-            WHERE customer2=? AND COALESCE(currency2, currency)=?
-        """, (cid, currency)).fetchone()[0] or 0
-
-        result += sent - received
-
-        # 3. الأجور لكلا الطرفين بعملة كل طرف (عليه = +، له = -)
-        fee1_rows = db.execute("""
-            SELECT COALESCE(fee1, 0), fee1_direction
-            FROM transfers
-            WHERE customer1=? AND COALESCE(currency1, currency)=?
-        """, (cid, currency)).fetchall()
-        for fee, direction in fee1_rows:
-            fee = fee or 0
-            result += fee if direction == "عليه" else -fee
-
-        fee2_rows = db.execute("""
-            SELECT COALESCE(fee2, 0), fee2_direction
-            FROM transfers
-            WHERE customer2=? AND COALESCE(currency2, currency)=?
-        """, (cid, currency)).fetchall()
-        for fee, direction in fee2_rows:
-            fee = fee or 0
-            result += fee if direction == "عليه" else -fee
-
-        if owns_conn:
-            db.close()
+        popup_ref['value']=self.popup(box,.40)
+    def customers(self):
+        with self.db_session() as db: return db.execute('SELECT id,name FROM customers ORDER BY name').fetchall()
+    def balance(self,cid,cur,db=None):
+        own=db is None; db=db or self.connect()
+        r=db.execute('''SELECT
+          COALESCE(SUM(CASE WHEN kind='دفع' THEN amount WHEN kind='قبض' THEN -amount ELSE 0 END),0)
+          FROM entries WHERE customer_id=? AND currency=?''',(cid,cur)).fetchone()[0]
+        sent=db.execute('SELECT COALESCE(SUM(sender_amount),0) FROM customer_transfers WHERE sender_id=? AND sender_currency=?',(cid,cur)).fetchone()[0]
+        got=db.execute('SELECT COALESCE(SUM(receiver_amount),0) FROM customer_transfers WHERE receiver_id=? AND receiver_currency=?',(cid,cur)).fetchone()[0]
+        fees1=db.execute('SELECT COALESCE(SUM(fee_sender * CASE fee_sender_direction WHEN \'عليه\' THEN 1 ELSE -1 END),0) FROM customer_transfers WHERE sender_id=? AND sender_currency=?',(cid,cur)).fetchone()[0]
+        fees2=db.execute('SELECT COALESCE(SUM(fee_receiver * CASE fee_receiver_direction WHEN \'عليه\' THEN 1 ELSE -1 END),0) FROM customer_transfers WHERE receiver_id=? AND receiver_currency=?',(cid,cur)).fetchone()[0]
+        internal=db.execute("SELECT COALESCE(SUM(sender_amount+fee),0) FROM internal_transfers WHERE sender_id=? AND sender_currency=? AND status<>'cancelled'",(cid,cur)).fetchone()[0]
+        result=float(r or 0)+float(sent or 0)-float(got or 0)+float(fees1 or 0)+float(fees2 or 0)+float(internal or 0)
+        if own: db.close()
         return result
+    def cash(self,cur,db=None):
+        own=db is None; db=db or self.connect()
+        entries=db.execute("SELECT COALESCE(SUM(CASE WHEN kind='قبض' THEN amount WHEN kind='دفع' THEN -amount ELSE 0 END),0) FROM entries WHERE currency=?",(cur,)).fetchone()[0]
+        delivered=db.execute("SELECT COALESCE(SUM(delivery_amount),0) FROM internal_transfers WHERE delivery_currency=? AND status='delivered'",(cur,)).fetchone()[0]
+        value=float(entries or 0)-float(delivered or 0)
+        if own: db.close()
+        return value
 
-    def cashbox_totals(self, currency, conn=None):
-        owns_conn = conn is None
-        db = conn or self.connect()
+    def customer_balance_without_internal(self,cid,cur,db):
+        'Customer-to-customer ledger balance; excludes external/internal remittances.'
+        entries=db.execute('''SELECT COALESCE(SUM(
+            CASE WHEN kind='دفع' THEN amount WHEN kind='قبض' THEN -amount ELSE 0 END),0)
+            FROM entries WHERE customer_id=? AND currency=?''',(cid,cur)).fetchone()[0]
+        sent=db.execute('SELECT COALESCE(SUM(sender_amount),0) FROM customer_transfers WHERE sender_id=? AND sender_currency=?',(cid,cur)).fetchone()[0]
+        got=db.execute('SELECT COALESCE(SUM(receiver_amount),0) FROM customer_transfers WHERE receiver_id=? AND receiver_currency=?',(cid,cur)).fetchone()[0]
+        fees1=db.execute('''SELECT COALESCE(SUM(fee_sender *
+            CASE fee_sender_direction WHEN 'عليه' THEN 1 ELSE -1 END),0)
+            FROM customer_transfers WHERE sender_id=? AND sender_currency=?''',(cid,cur)).fetchone()[0]
+        fees2=db.execute('''SELECT COALESCE(SUM(fee_receiver *
+            CASE fee_receiver_direction WHEN 'عليه' THEN 1 ELSE -1 END),0)
+            FROM customer_transfers WHERE receiver_id=? AND receiver_currency=?''',(cid,cur)).fetchone()[0]
+        return float(entries or 0)+float(sent or 0)-float(got or 0)+float(fees1 or 0)+float(fees2 or 0)
 
-        rows = db.execute("""
-            SELECT kind, COALESCE(SUM(amount), 0)
-            FROM transactions
-            WHERE currency=? AND kind IN ('receipt', 'payment')
-            GROUP BY kind
-        """, (currency,)).fetchall()
-        totals = dict(rows)
-        received = totals.get("receipt", 0) or 0
-        paid = totals.get("payment", 0) or 0
+    def base_totals(self):
+        'Aggregate receivables/payables strictly between registered customers.'
+        totals={'USD':{'receivable':0.0,'payable':0.0},
+                'EUR':{'receivable':0.0,'payable':0.0}}
+        with self.db_session() as db:
+            ids=[r[0] for r in db.execute('SELECT id FROM customers').fetchall()]
+            for cid in ids:
+                for cur in CURRENCIES:
+                    amount=self.customer_balance_without_internal(cid,cur,db)
+                    if amount>0:
+                        totals[cur]['receivable']+=amount
+                    elif amount<0:
+                        totals[cur]['payable']+=-amount
+        rate=self.rate()
+        receivable_usd=totals['USD']['receivable']+totals['EUR']['receivable']*rate
+        payable_usd=totals['USD']['payable']+totals['EUR']['payable']*rate
+        return totals,rate,receivable_usd,payable_usd,receivable_usd-payable_usd
 
-        extra_rows = db.execute("""
-            SELECT cash_effect, COALESCE(SUM(amount), 0)
-            FROM extra_debts
-            WHERE currency=? AND cash_effect IN ('in', 'out')
-            GROUP BY cash_effect
-        """, (currency,)).fetchall()
-        etotals = dict(extra_rows)
-        received += etotals.get("in", 0) or 0
-        paid += etotals.get("out", 0) or 0
+    def base_cashbox_page(self,*_):
+        self.page('صندوق الأساس')
+        totals,rate,receivable,payable,net=self.base_totals()
+        self.root_box.add_widget(self.label('أرصدة العملاء فقط — دون الصندوق المحلي والحوالات الداخلية',12,GRAY,dp(42)))
+        self.root_box.add_widget(self.label('ما لنا عند العملاء',18,GREEN,dp(38)))
+        self.root_box.add_widget(self.label(f"USD: {totals['USD']['receivable']:,.2f}",17,GREEN,dp(42)))
+        self.root_box.add_widget(self.label(f"EUR: {totals['EUR']['receivable']:,.2f}",17,GREEN,dp(42)))
+        self.root_box.add_widget(self.label('ما علينا للعملاء',18,RED,dp(38)))
+        self.root_box.add_widget(self.label(f"USD: {totals['USD']['payable']:,.2f}",17,RED,dp(42)))
+        self.root_box.add_widget(self.label(f"EUR: {totals['EUR']['payable']:,.2f}",17,RED,dp(42)))
+        self.root_box.add_widget(self.label(f'سعر اليورو المنشور: 1 EUR = {rate:,.6f} USD',14,NAVY,dp(40)))
+        self.root_box.add_widget(self.label(f'إجمالي ما لنا بعد التقويم: {receivable:,.2f} USD',15,GREEN,dp(46)))
+        self.root_box.add_widget(self.label(f'إجمالي ما علينا بعد التقويم: {payable:,.2f} USD',15,RED,dp(46)))
+        self.root_box.add_widget(self.label(f'صافي صندوق الأساس: {net:,.2f} USD',21,NAVY,dp(62)))
 
-        if owns_conn:
-            db.close()
-        return received, paid
+    def home_item(self,title,icon_name,callback):
+        card=BoxLayout(orientation='vertical',spacing=dp(2),padding=dp(2),
+                       size_hint_y=None,height=dp(112))
+        # Load the matching PNG asset for BOTH cashbox and base cashbox.
+        # Keep the vector safe only as a fallback if cashbox.png is missing.
+        icon_path = os.path.join(BASE_DIR, 'assets', 'icons', icon_name + '.png')
+        if os.path.isfile(icon_path) and os.path.getsize(icon_path) > 0:
+            card.add_widget(Image(
+                source=icon_path,
+                size_hint=(1, None),
+                height=dp(61),
+                allow_stretch=True,
+                keep_ratio=True,
+                anim_delay=0,
+            ))
+        elif icon_name == 'cashbox':
+            card.add_widget(CashboxIcon(size_hint=(1, None), height=dp(61)))
+        else:
+            symbols = {'customers': ('👥', 34), 'rates': ('€  ⇄  $', 25), 'base': ('Σ', 38)}
+            symbol = symbols.get(icon_name)
+            if symbol:
+                card.add_widget(self.label(symbol[0], symbol[1], GOLD, dp(61)))
+            else:
+                card.add_widget(Widget(size_hint=(1, None), height=dp(61)))
+        card.add_widget(self.button(title,callback,SILVER,NAVY,dp(47)))
+        return card
 
-    def customer_details(self, cid):
-        self.page("حساب العميل")
-        db = self.connect()
-        customer = db.execute(
-            "SELECT name, phone FROM customers WHERE id=?", (cid,)
-        ).fetchone()
-        transactions = db.execute("""
-            SELECT id, kind, amount, currency, note, created_at
-            FROM transactions
-            WHERE customer_id=?
-            ORDER BY id DESC
-        """, (cid,)).fetchall()
-        transfers = db.execute("""
-            SELECT id, customer1, customer2,
-                   COALESCE(amount1, amount), COALESCE(currency1, currency),
-                   COALESCE(amount2, amount), COALESCE(currency2, currency),
-                   fee1, fee1_direction, fee2, fee2_direction, note, created_at
-            FROM transfers
-            WHERE customer1=? OR customer2=?
-            ORDER BY id DESC
-        """, (cid, cid)).fetchall()
-        all_names = dict(db.execute("SELECT id, name FROM customers").fetchall())
-        balances = {c: self.balance(cid, c, db) for c in CURRENCIES}
-        db.close()
+    def toggle_theme(self,*_):
+        global NAVY,GREEN,GOLD,LIGHT,WHITE,DARK,SILVER,RED,GRAY
+        self.dark_mode=not self.dark_mode
+        if self.dark_mode:
+            NAVY=(.78,.82,.72,1); GREEN=(.28,.48,.32,1); GOLD=(.78,.62,.30,1)
+            LIGHT=(.07,.09,.07,1); WHITE=(.14,.17,.14,1); DARK=(.93,.91,.84,1)
+            SILVER=(.20,.24,.19,1); RED=(.82,.34,.29,1); GRAY=(.68,.70,.62,1)
+        else:
+            NAVY=(.10,.16,.11,1); GREEN=(.18,.39,.25,1); GOLD=(.72,.56,.24,1)
+            LIGHT=(.97,.95,.88,1); WHITE=(1,.99,.94,1); DARK=(.16,.18,.13,1)
+            SILVER=(.91,.88,.78,1); RED=(.66,.22,.18,1); GRAY=(.43,.45,.38,1)
+        Window.clearcolor=LIGHT
+        self.set_bg(self.root_box,LIGHT)
+        self.home()
 
-        if not customer:
-            self.message("العميل غير موجود")
-            self.customers_page()
-            return
+    def home(self,*_):
+        self.clear(); top=BoxLayout(orientation='horizontal',size_hint_y=None,height=dp(88),padding=dp(5),spacing=dp(5)); self.set_bg(top,NAVY)
+        brand=BoxLayout(orientation='vertical')
+        brand.add_widget(self.label('boodes',25,WHITE,dp(45))); brand.add_widget(self.label('نظام محاسبة — النسخة النظيفة',13,SILVER,dp(25)))
+        top.add_widget(brand); top.add_widget(self.button('الوضع الداكن' if not self.dark_mode else 'الوضع الفاتح',self.toggle_theme,SILVER,NAVY,dp(44)))
+        self.root_box.add_widget(top); self.root_box.add_widget(self.label('لوحة التحكم',18,NAVY,dp(32)))
+        s=ScrollView(do_scroll_x=False)
+        grid=GridLayout(cols=2,spacing=dp(7),padding=dp(3),size_hint_y=None)
+        grid.bind(minimum_height=grid.setter('height'))
+        items=[('الصندوق المحلي','cashbox',self.cash_page),('صندوق الأساس','base',self.base_cashbox_page),('سجل العملاء','customers',self.customers_page),
+          ('سند قبض','receipt',lambda *_:self.entry_form('قبض')),
+          ('سند دفع','payment',lambda *_:self.entry_form('دفع')),('سجل سندات القبض والدفع','transfer_history',self.entry_history),
+          ('تحويل بين العملاء','customer_transfer',self.transfer_form),('سجل التحويلات','transfer_history',self.transfer_list),
+          ('حوالة داخلية','internal_transfer',self.internal_form),('الحوالات المعلقة','pending_transfers',self.pending_page),
+          ('أسعار العملات','rates',self.rates_page),('الأرباح والخسائر','reports',self.reports),
+          ('نسخ احتياطي','backup',self.backup),('تصدير Excel','excel_export',self.export_excel)]
+        for title,icon,fn in items: grid.add_widget(self.home_item(title,icon,fn))
+        s.add_widget(grid); self.root_box.add_widget(s)
 
-        self.root_box.add_widget(self.label(customer[0], 22, NAVY))
-        if customer[1]:
-            self.root_box.add_widget(self.label("الهاتف: " + customer[1], 14))
-        self.root_box.add_widget(
-            self.button(
-                "تعديل بيانات العميل",
-                lambda x: self.add_customer(customer_id=cid),
-                height=dp(46),
-            )
-        )
-        self.root_box.add_widget(self.label("الأرصدة حسب العملة", 17, NAVY, dp(34)))
-        for currency in CURRENCIES:
-            amount = balances[currency]
-            self.root_box.add_widget(
-                self.button(
-                    currency + " : " + format(amount, ".2f"),
-                    lambda x, c=currency: self.currency_details(cid, c),
-                    SILVER,
-                    NAVY,
-                    dp(44),
-                )
-            )
+    def cash_page(self,*_):
+        self.page('الصندوق المحلي')
+        for cur in CURRENCIES: self.root_box.add_widget(self.label(f'{cur}: {self.cash(cur):,.2f}',21,GREEN,dp(48)))
+        self.root_box.add_widget(self.label('الرصيد ناتج عن سندات القبض والدفع والحوالات التي تم تسليمها فقط.',12,GRAY,dp(50)))
 
-        self.root_box.add_widget(self.label("سجل الحركات", 17, NAVY, dp(34)))
-        scroll, items = self.make_scroll()
-        for tid, kind, amount, currency, note, date in transactions:
-            text = (
-                KINDS.get(kind, kind)
-                + " | "
-                + format(amount, ".2f")
-                + " "
-                + currency
-                + "\n"
-                + date
-            )
-            if note:
-                text += "\n" + note
-            items.add_widget(
-                self.button(
-                    text,
-                    lambda x, transaction_id=tid: self.transaction_details(
-                        transaction_id, cid
-                    ),
-                    WHITE,
-                    DARK,
-                    dp(74),
-                )
-            )
-        if not transactions:
-            items.add_widget(self.label("لا توجد حركات عادية", 14))
-        self.root_box.add_widget(scroll)
+    def customers_page(self,*_):
+        self.page('سجل العملاء'); self.root_box.add_widget(self.button('إضافة عميل',self.customer_form,GREEN,WHITE))
+        s,g=self.scroll()
+        for cid,name in self.customers():
+            card=BoxLayout(orientation='vertical',size_hint_y=None,height=dp(104),spacing=dp(2),padding=dp(3))
+            card.add_widget(self.button(name,lambda _b,c=cid:self.customer_details(c),SILVER,NAVY,dp(42)))
+            balances=BoxLayout(size_hint_y=None,height=dp(38),spacing=dp(4))
+            for cur in CURRENCIES:
+                amount=self.balance(cid,cur)
+                # Positive = لنا (red); negative = علينا (green).
+                status='لنا' if amount>0 else ('علينا' if amount<0 else 'متوازن')
+                color=RED if amount>0 else (GREEN if amount<0 else GRAY)
+                balances.add_widget(self.label(f'{cur}: {abs(amount):,.2f} {status}',12,color,dp(36)))
+            card.add_widget(balances); g.add_widget(card)
+        self.root_box.add_widget(s)
+    def customer_form(self,*_,cid=None):
+        name=self.field('اسم العميل'); phone=self.field('رقم الهاتف (اختياري)')
+        if cid:
+            with self.db_session() as db: r=db.execute('SELECT name,phone FROM customers WHERE id=?',(cid,)).fetchone()
+            if r:
+                name.set_raw_text(r[0]) if isinstance(name,ArabicTextInput) else setattr(name,'text',r[0])
+                phone.set_raw_text(r[1] or '') if isinstance(phone,ArabicTextInput) else setattr(phone,'text',r[1] or '')
+        box=BoxLayout(orientation='vertical',padding=dp(10),spacing=dp(7)); box.add_widget(name); box.add_widget(phone)
+        p=self.popup(box,.48)
+        def save(*_):
+            n=self.value(name).strip()
+            if not n: self.msg('أدخل اسم العميل'); return
+            with self.db_session() as db:
+                if cid: db.execute('UPDATE customers SET name=?,phone=? WHERE id=?',(n,self.value(phone).strip(),cid))
+                else: db.execute('INSERT INTO customers(name,phone) VALUES(?,?)',(n,self.value(phone).strip()))
+            p.dismiss(); self.customers_page()
+        box.add_widget(self.button('حفظ',save,GREEN,WHITE))
+    def customer_details(self,cid):
+        with self.db_session() as db:
+            r=db.execute('SELECT name,phone FROM customers WHERE id=?',(cid,)).fetchone()
+        if not r: self.msg('العميل غير موجود'); return
+        self.page('بيانات العميل'); self.root_box.add_widget(self.label(r[0],22,NAVY,dp(44)))
+        if r[1]: self.root_box.add_widget(self.label(r[1],13,GRAY,dp(30)))
+        for cur in CURRENCIES:
+            amount=self.balance(cid,cur)
+            status='لنا' if amount>0 else ('علينا' if amount<0 else 'متوازن')
+            color=RED if amount>0 else (GREEN if amount<0 else GRAY)
+            self.root_box.add_widget(self.label(f'رصيد {cur}: {abs(amount):,.2f} {status}',17,color,dp(40)))
+        self.root_box.add_widget(self.button('تعديل بيانات العميل',lambda *_:self.customer_form(cid=cid)))
+        self.root_box.add_widget(self.label('سجل حركات العميل',16,NAVY,dp(36)))
+        s,g=self.scroll(); ledger=[]
+        with self.db_session() as db:
+            entries=db.execute("SELECT id,kind,amount,currency,note,created_at FROM entries WHERE customer_id=? ORDER BY id DESC",(cid,)).fetchall()
+            transfers=db.execute("SELECT t.id,a.name,b.name,t.sender_id,t.sender_amount,t.sender_currency,t.receiver_amount,t.receiver_currency,t.profit_usd,t.created_at FROM customer_transfers t JOIN customers a ON a.id=t.sender_id JOIN customers b ON b.id=t.receiver_id WHERE t.sender_id=? OR t.receiver_id=? ORDER BY t.id DESC",(cid,cid)).fetchall()
+            internals=db.execute("SELECT id,sender_amount,sender_currency,delivery_amount,delivery_currency,status,beneficiary,created_at FROM internal_transfers WHERE sender_id=? ORDER BY id DESC",(cid,)).fetchall()
+        for x in entries:
+            ledger.append((x[5], 'entry', x[0], f'سند {x[1]}: {x[2]:g} {x[3]}'+(f' | {x[4]}' if x[4] else ''), GREEN if x[1]=='قبض' else RED))
+        for x in transfers:
+            role='مرسل' if x[3]==cid else 'مستفيد'
+            ledger.append((x[9], 'transfer', x[0], f'تحويل بين العملاء ({role}): {x[1]} → {x[2]} | {x[4]:g} {x[5]} إلى {x[6]:g} {x[7]} | الربح {x[8]:.2f} USD', DARK))
+        for x in internals:
+            ledger.append((x[7], 'internal', x[0], f'حوالة إلى {x[6]}: {x[1]:g} {x[2]} | تسليم {x[3]:g} {x[4]} | {x[5]}', DARK))
+        ledger.sort(key=lambda item:item[0],reverse=True)
+        if not ledger: g.add_widget(self.label('لا توجد حركات مسجلة لهذا العميل',13,GRAY,dp(42)))
+        for when,kind,record_id,description,color in ledger:
+            item=BoxLayout(orientation='vertical',size_hint_y=None,height=dp(88),spacing=dp(2),padding=dp(2))
+            item.add_widget(self.label(description,12,color,dp(34)))
+            item.add_widget(self.label(when,10,GRAY,dp(18)))
+            actions=BoxLayout(size_hint_y=None,height=dp(32),spacing=dp(5))
+            if kind=='entry':
+                actions.add_widget(self.button('تعديل',lambda *_ ,i=record_id,k=description:self.entry_form(self._entry_kind(i),edit_id=i),height=dp(31)))
+                actions.add_widget(self.button('حذف',lambda *_ ,i=record_id:self.delete_entry_from_customer(i,cid),RED,WHITE,dp(31)))
+            elif kind=='transfer':
+                actions.add_widget(self.button('تعديل',lambda *_ ,i=record_id:self.transfer_form(edit_id=i),height=dp(31)))
+                actions.add_widget(self.button('حذف',lambda *_ ,i=record_id:self.delete_transfer_from_customer(i,cid),RED,WHITE,dp(31)))
+            else:
+                with self.db_session() as db:
+                    state=db.execute('SELECT status FROM internal_transfers WHERE id=?',(record_id,)).fetchone()
+                if state and state[0]!='cancelled':
+                    actions.add_widget(self.button('تعديل',lambda *_ ,i=record_id:self.internal_form(edit_id=i),height=dp(31)))
+                actions.add_widget(self.button('حذف',lambda *_ ,i=record_id:self.delete_internal_from_customer(i,cid),RED,WHITE,dp(31)))
+            item.add_widget(actions); g.add_widget(item)
+        self.root_box.add_widget(s)
 
-        self.root_box.add_widget(self.label("التحويلات المرتبطة", 17, NAVY, dp(34)))
-        tscroll, titems = self.make_scroll()
-        for row in transfers:
-            (tid, c1, c2, amt1, cur1, amt2, cur2, fee1, dir1, fee2, dir2, note, date) = row
-            direction_text = (
-                f"من: {all_names.get(c1, '؟')} ({format(amt1, '.2f')} {cur1})"
-                f" ← إلى: {all_names.get(c2, '؟')} ({format(amt2, '.2f')} {cur2})"
-            )
-            text = direction_text + "\n" + date
-            if fee1 or fee2:
-                text += f"\nأجور المحوّل: {fee1} ({dir1}) | أجور المستفيد: {fee2} ({dir2})"
-            if note:
-                text += "\n" + note
-            titems.add_widget(
-                self.button(
-                    text,
-                    lambda x, transfer_id=tid, owner=cid: self.transfer_details(
-                        transfer_id, owner
-                    ),
-                    SILVER,
-                    NAVY,
-                    dp(90),
-                )
-            )
-        if not transfers:
-            titems.add_widget(self.label("لا توجد تحويلات", 14))
-        self.root_box.add_widget(tscroll)
+    def _entry_kind(self,entry_id):
+        with self.db_session() as db:
+            row=db.execute('SELECT kind FROM entries WHERE id=?',(entry_id,)).fetchone()
+        return row[0] if row else 'قبض'
 
-        actions = GridLayout(cols=2, spacing=dp(6), size_hint_y=None, height=dp(52))
-        for key, title in [("receipt", "قبض"), ("payment", "دفع")]:
-            actions.add_widget(
-                self.button(
-                    title,
-                    lambda x, k=key: self.transaction_form(cid, k),
-                    SILVER,
-                    NAVY,
-                    dp(48),
-                )
-            )
-        self.root_box.add_widget(actions)
-        self.root_box.add_widget(
-            self.button("حذف العميل", lambda x: self.delete_customer(cid), RED, WHITE, dp(48))
-        )
+    def delete_entry_from_customer(self,entry_id,cid):
+        def done():
+            with self.db_session() as db: db.execute("DELETE FROM entries WHERE id=? AND kind IN ('قبض','دفع')",(entry_id,))
+            self.customer_details(cid); self.msg('تم حذف السند وعكس أثره على رصيد العميل والصندوق')
+        self.confirm('حذف هذا السند؟ سيتم عكس أثره المحاسبي.',done)
 
-    def delete_customer(self, cid):
-        db = self.connect()
-        linked = db.execute("""
-            SELECT COUNT(*) FROM transfers WHERE customer1=? OR customer2=?
-        """, (cid, cid)).fetchone()[0]
-        balances = [self.balance(cid, c, db) for c in CURRENCIES]
-        db.close()
+    def delete_transfer_from_customer(self,transfer_id,cid):
+        def done():
+            with self.db_session() as db: db.execute('DELETE FROM customer_transfers WHERE id=?',(transfer_id,))
+            self.customer_details(cid); self.msg('تم حذف التحويل وعكس أثره على أرصدة العميلين')
+        self.confirm('حذف هذا التحويل؟ سيتم عكس أثره على أرصدة العميلين.',done)
 
-        if linked:
-            self.message(
-                "لا يمكن حذف هذا العميل لأن لديه تحويلات مرتبطة.\n"
-                "سيبقى حسابه وسجل تحويلاته محفوظاً."
-            )
-            return
-        if any(abs(v) > 0.000001 for v in balances):
-            self.message("لا يمكن حذف العميل لأن رصيده ليس صفراً في جميع العملات.")
-            return
+    def delete_internal_from_customer(self,transfer_id,cid):
+        def done():
+            with self.db_session() as db: db.execute('DELETE FROM internal_transfers WHERE id=?',(transfer_id,))
+            self.customer_details(cid); self.msg('تم حذف الحوالة وعكس أثرها على رصيد العميل والصندوق المحلي إن كانت مسلّمة')
+        self.confirm('حذف هذه الحوالة؟ إذا كانت مسلّمة سيُعكس خصم الصندوق المحلي أيضاً.',done)
 
-        def do_delete():
-            db2 = self.connect()
-            db2.execute("DELETE FROM transactions WHERE customer_id=?", (cid,))
-            db2.execute("DELETE FROM customers WHERE id=?", (cid,))
-            db2.commit()
-            db2.close()
-            self.customers_page()
-            self.message("تم حذف العميل")
+    def customer_spinner(self,selected=None):
+        rows=self.customers()
+        # Use the exact rendered option as the lookup key; never infer an ID from its visual order.
+        labels=[]; mp={}
+        for cid,name in rows:
+            shown=ar(f'{name}  (#{cid})')
+            labels.append(shown); mp[shown]=cid
+        spn=self.spin(labels[0] if labels else '',labels); spn.disabled=not labels
+        if selected is not None:
+            chosen=next((k for k,v in mp.items() if v==selected),None)
+            if chosen is not None: spn.text=chosen
+        return spn,mp
 
-        self.confirm(
-            "رصيد العميل صفر ولا توجد تحويلات مرتبطة. هل تريد حذفه؟", do_delete
-        )
-
-    # -----------------------------------------------------
-    # كشف العملة
-    # -----------------------------------------------------
-    def currency_details(self, cid, currency):
-        self.page("كشف حساب العملة")
-        db = self.connect()
-        customer = db.execute(
-            "SELECT name FROM customers WHERE id=?", (cid,)
-        ).fetchone()
-        rows = db.execute("""
-            SELECT kind, amount, note, created_at
-            FROM transactions
-            WHERE customer_id=? AND currency=?
-            ORDER BY id DESC
-        """, (cid, currency)).fetchall()
-        bal = self.balance(cid, currency, db)
-        db.close()
-
-        self.root_box.add_widget(self.label(customer[0] if customer else "", 19, NAVY))
-        self.root_box.add_widget(
-            self.label(currency + " : " + format(bal, ".2f"), 20, BLUE)
-        )
-        scroll, items = self.make_scroll()
-        for kind, amount, note, date in rows:
-            text = KINDS.get(kind, kind) + " | " + format(amount, ".2f") + "\n" + date
-            if note:
-                text += "\n" + note
-            items.add_widget(self.label(text, 15, DARK, dp(68)))
-        self.root_box.add_widget(scroll)
-        self.root_box.add_widget(
-            self.button(
-                "رجوع إلى حساب العميل",
-                lambda x: self.customer_details(cid),
-                height=dp(48),
-            )
-        )
-
-    # -----------------------------------------------------
-    # اختيار عميل لسند
-    # -----------------------------------------------------
-    def choose_customer(self, kind):
-        db = self.connect()
-        rows = db.execute("SELECT id, name FROM customers ORDER BY name").fetchall()
-        db.close()
-        if not rows:
-            self.message("أضف عميلاً أولاً")
-            return
-        box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(7))
-        box.add_widget(self.label("اختر العميل", 19, NAVY))
-        scroll, items = self.make_scroll()
-        for cid, name in rows:
-            items.add_widget(
-                self.button(
-                    name,
-                    lambda x, customer_id=cid: (
-                        p.dismiss(),
-                        self.transaction_form(customer_id, kind),
-                    ),
-                    height=dp(50),
-                )
-            )
-        box.add_widget(scroll)
-        p = self.popup(box, 0.75)
-
-    # -----------------------------------------------------
-    # سندات قبض ودفع وديون
-    # -----------------------------------------------------
-    def transaction_form(self, cid, kind, tid=None):
-        editing = tid is not None
-        old = None
-        if not editing and kind not in ACTIVE_KINDS:
-            self.message("المتاح حالياً هو سند القبض وسند الدفع فقط")
-            return
-        if editing:
-            db = self.connect()
-            old = db.execute("""
-                SELECT kind, amount, currency, note FROM transactions WHERE id=?
-            """, (tid,)).fetchone()
-            db.close()
-            if not old:
-                self.message("الحركة غير موجودة")
-                return
-            if old[0] not in ACTIVE_KINDS:
-                self.message("هذه حركة قديمة من نوع الدين؛ يمكنك الاحتفاظ بها أو حذفها، ولا يمكن إنشاء ديون جديدة")
-                return
-
-        kind_labels_raw = list(ACTIVE_KINDS.values())
-        kind_labels_disp = [ar(v) for v in kind_labels_raw]
-        disp_to_kind = {ar(v): k for k, v in ACTIVE_KINDS.items()}
-        initial_kind_raw = KINDS[old[0]] if editing else ACTIVE_KINDS[kind]
-
-        box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(6))
-        box.add_widget(
-            self.label("تعديل الحركة" if editing else KINDS[kind], 19, NAVY, dp(36))
-        )
-        kind_spinner = Spinner(
-            text=ar(initial_kind_raw),
-            values=kind_labels_disp,
-            option_cls=ArabicSpinnerOption,
-            size_hint_y=None,
-            height=dp(44),
-            font_size=sp(15),
-            color=NAVY,
-            disabled=not editing,
-            **self._font_kwargs(),
-        )
-        amount = self.input_field("المبلغ بالأرقام الإنجليزية", True)
-        currency = self.currency_spinner(old[2] if editing else "USD")
-        note = self.input_field("البيان والملاحظات")
-        if editing:
-            amount.text = str(old[1])
-            note.text = old[3] or ""
-
-        for widget in [
-            self.label("نوع الحركة", 15, DARK, dp(28)),
-            kind_spinner,
-            self.label("المبلغ", 15, DARK, dp(28)),
-            amount,
-            self.label("العملة", 15, DARK, dp(28)),
-            currency,
-            self.label("البيان", 15, DARK, dp(28)),
-            note,
-        ]:
-            box.add_widget(widget)
-
-        def save(btn):
+    def entry_form(self,kind,edit_id=None):
+        rows=self.customers()
+        if not rows: self.msg('أضف عميلاً أولاً'); return
+        if edit_id is not None:
+            with self.db_session() as db:
+                old=db.execute("SELECT customer_id,kind,amount,currency,note FROM entries WHERE id=?",(edit_id,)).fetchone()
+            if not old or old[1] not in ('قبض','دفع'):
+                self.msg('السند غير موجود أو لا يمكن تعديله'); return
+            kind=old[1]
+        else: old=None
+        who,mp=self.customer_spinner(old[0] if old else None)
+        amount=self.field('المبلغ',True); cur=self.spin(); note=self.field('ملاحظات')
+        if old:
+            amount.text=str(old[2]); cur.text=old[3]
+            note.set_raw_text(old[4] or '') if isinstance(note,ArabicTextInput) else setattr(note,'text',old[4] or '')
+        box=BoxLayout(orientation='vertical',padding=dp(9),spacing=dp(5))
+        for w in (self.label('تعديل سند '+kind if edit_id else 'سند '+kind,18,NAVY,dp(32)),who,amount,cur,note): box.add_widget(w)
+        p=self.popup(box,.64)
+        def save(*_):
             try:
-                value = float(amount.text)
-                if value <= 0:
-                    raise ValueError
-            except ValueError:
-                self.message("أدخل مبلغاً صحيحاً أكبر من صفر")
-                return
+                cid=mp[who.text]; a=float(amount.text)
+                if a<=0 or cur.text not in CURRENCIES: raise ValueError
+            except Exception: self.msg('تحقق من العميل والمبلغ'); return
+            with self.db_session() as db:
+                if edit_id:
+                    db.execute("UPDATE entries SET customer_id=?,amount=?,currency=?,note=? WHERE id=? AND kind IN ('قبض','دفع')",
+                               (cid,a,cur.text,self.value(note).strip(),edit_id))
+                else:
+                    db.execute('INSERT INTO entries(customer_id,kind,amount,currency,note,created_at) VALUES(?,?,?,?,?,?)',
+                               (cid,kind,a,cur.text,self.value(note).strip(),stamp()))
+            p.dismiss(); self.entry_history(); self.msg('تم تعديل السند' if edit_id else 'تم حفظ السند')
+        box.add_widget(self.button('حفظ التعديلات' if edit_id else 'حفظ السند',save,GREEN,WHITE))
 
-            selected = disp_to_kind.get(kind_spinner.text)
-            if not selected:
-                self.message("نوع الحركة غير صحيح")
-                return
+    def entry_history(self,*_):
+        self.page('سجل سندات القبض والدفع'); s,g=self.scroll()
+        with self.db_session() as db:
+            rows=db.execute("SELECT e.id,c.name,e.kind,e.amount,e.currency,e.note,e.created_at FROM entries e JOIN customers c ON c.id=e.customer_id WHERE e.kind IN ('قبض','دفع') ORDER BY e.id DESC").fetchall()
+        if not rows: g.add_widget(self.label('لا توجد سندات قبض أو دفع بعد',14,GRAY,dp(45)))
+        for r in rows:
+            box=BoxLayout(orientation='vertical',size_hint_y=None,height=dp(100),spacing=dp(2))
+            box.add_widget(self.label(f'العميل: {r[1]} | النوع: {r[2]}',14,NAVY,dp(28)))
+            box.add_widget(self.label(f'المبلغ: {r[3]:g} {r[4]} | {r[6]}',12,DARK,dp(25)))
+            if r[5]: box.add_widget(self.label(f'ملاحظات: {r[5]}',11,GRAY,dp(22)))
+            row=BoxLayout(size_hint_y=None,height=dp(36),spacing=dp(5))
+            row.add_widget(self.button('تعديل',lambda *_ ,i=r[0],k=r[2]:self.entry_form(k,edit_id=i),height=dp(34)))
+            row.add_widget(self.button('حذف',lambda *_ ,i=r[0]:self.delete_entry(i),RED,WHITE,dp(34)))
+            box.add_widget(row); g.add_widget(box)
+        self.root_box.add_widget(s)
 
-            db = self.connect()
-            if editing:
-                db.execute("""
-                    UPDATE transactions SET kind=?, amount=?, currency=?, note=? WHERE id=?
-                """, (selected, value, currency.text, note.text.strip(), tid))
-            else:
-                db.execute("""
-                    INSERT INTO transactions (customer_id, kind, amount, currency, note, created_at)
-                    VALUES(?, ?, ?, ?, ?, ?)
-                """, (cid, selected, value, currency.text, note.text.strip(), now_text()))
-            db.commit()
-            db.close()
-            p.dismiss()
-            self.customer_details(cid)
-
-        box.add_widget(self.button("حفظ الحركة", save, GREEN, WHITE, dp(50)))
-        p = self.popup(box, 0.9)
-
-    def transaction_details(self, tid, cid):
-        db = self.connect()
-        row = db.execute("""
-            SELECT kind, amount, currency, note, created_at FROM transactions WHERE id=?
-        """, (tid,)).fetchone()
-        db.close()
-        if not row:
-            self.message("الحركة غير موجودة")
-            return
-        kind, amount, currency, note, date = row
-        box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
-        box.add_widget(self.label(KINDS.get(kind, kind), 19, NAVY))
-        box.add_widget(self.label(format(amount, ".2f") + " " + currency, 18))
-        box.add_widget(self.label(date, 14))
-        if note:
-            box.add_widget(self.label(note, 15))
-
+    def delete_entry(self,entry_id):
         def remove():
-            db2 = self.connect()
-            db2.execute("DELETE FROM transactions WHERE id=?", (tid,))
-            db2.commit()
-            db2.close()
-            self.customer_details(cid)
+            with self.db_session() as db:
+                cur=db.execute("DELETE FROM entries WHERE id=? AND kind IN ('قبض','دفع')",(entry_id,))
+                if cur.rowcount!=1: raise ValueError('السند غير موجود')
+            self.entry_history(); self.msg('تم حذف السند وعكس أثره على رصيد العميل والصندوق المحلي')
+        self.confirm('هل تريد حذف هذا السند؟ سيتم عكس أثره المحاسبي.',remove)
 
-        box.add_widget(
-            self.button(
-                "تعديل",
-                lambda x: (p.dismiss(), self.transaction_form(cid, kind, tid)),
-                height=dp(48),
-            )
-        )
-        box.add_widget(
-            self.button(
-                "حذف الحركة",
-                lambda x: (p.dismiss(), self.confirm("هل تريد حذف الحركة؟", remove)),
-                RED,
-                WHITE,
-                dp(48),
-            )
-        )
-        p = self.popup(box, 0.6)
+    def rates_page(self,*_):
+        self.page('أسعار العملات'); f=self.field('1 EUR = ? USD',True); f.text=str(self.rate())
+        self.root_box.add_widget(self.label('السعر الجديد يُستخدم للعمليات القادمة فقط.',13,GRAY,dp(36))); self.root_box.add_widget(f)
+        def save(*_):
+            try: v=float(f.text); assert v>0
+            except Exception: self.msg('أدخل سعراً أكبر من صفر'); return
+            with self.db_session() as db: db.execute("INSERT INTO settings(key,value) VALUES('eur_usd',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(v),))
+            self.msg('تم حفظ السعر')
+        self.root_box.add_widget(self.button('حفظ السعر',save,GREEN,WHITE))
 
-    # -----------------------------------------------------
-    # التحويل بين العملاء (عملة ومبلغ لكل طرف + أجور له/عليه)
-    # -----------------------------------------------------
-    def get_customers(self):
-        db = self.connect()
-        rows = db.execute("SELECT id, name FROM customers ORDER BY name").fetchall()
-        db.close()
-        return rows
-
-    def transfer_form(self, instance=None, transfer_id=None, owner_id=None):
-        editing = transfer_id is not None
-        old = None
-        if editing:
-            db = self.connect()
-            old = db.execute("""
-                SELECT customer1, customer2,
-                       COALESCE(amount1, amount), COALESCE(currency1, currency),
-                       COALESCE(amount2, amount), COALESCE(currency2, currency),
-                       fee1, fee1_direction, fee2, fee2_direction, note
-                FROM transfers WHERE id=?
-            """, (transfer_id,)).fetchone()
-            db.close()
-            if not old:
-                self.message("التحويل غير موجود")
-                return
-
-        customers = self.get_customers()
-        if len(customers) < 2:
-            self.message("يجب إضافة عميلين على الأقل لإجراء تحويل")
-            return
-
-        names = {cid: name for cid, name in customers}
-        ids = [cid for cid, name in customers]
-        display_to_id = {ar(name): cid for cid, name in customers}
-        values = [ar(name) for cid, name in customers]
-        direction_values = [ar("عليه"), ar("له")]
-        direction_to_raw = {ar("عليه"): "عليه", ar("له"): "له"}
-
-        box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(6))
-        box.add_widget(self.label("تحويل بين العملاء", 20, NAVY, dp(36)))
-
-        def spinner_for(cid=None):
-            raw_selected = names.get(cid, customers[0][1])
-            return Spinner(
-                text=ar(raw_selected),
-                values=values,
-                option_cls=ArabicSpinnerOption,
-                size_hint_y=None,
-                height=dp(44),
-                font_size=sp(15),
-                color=NAVY,
-                **self._font_kwargs(),
-            )
-
-        c1 = spinner_for(old[0] if editing else None)
-        amount1 = self.input_field("مبلغ المحوّل (عليه)", True)
-        currency1 = self.currency_spinner(old[3] if editing else "EUR")
-
-        c2 = spinner_for(old[1] if editing else ids[1])
-        amount2 = self.input_field("مبلغ المستفيد (له)", True)
-        currency2 = self.currency_spinner(old[5] if editing else "USD")
-
-        fee1 = self.input_field("أجور العميل المحوّل (اختياري)", True)
-        dir1 = Spinner(
-            text=ar(old[7] if editing else "عليه"),
-            values=direction_values,
-            option_cls=ArabicSpinnerOption,
-            size_hint_y=None,
-            height=dp(42),
-            color=NAVY,
-            **self._font_kwargs(),
-        )
-        fee2 = self.input_field("أجور العميل المستفيد (اختياري)", True)
-        dir2 = Spinner(
-            text=ar(old[9] if editing else "له"),
-            values=direction_values,
-            option_cls=ArabicSpinnerOption,
-            size_hint_y=None,
-            height=dp(42),
-            color=NAVY,
-            **self._font_kwargs(),
-        )
-        note = self.input_field("ملاحظات التحويل")
-
-        if editing:
-            amount1.text = str(old[2])
-            amount2.text = str(old[4])
-            fee1.text = str(old[6] or 0)
-            fee2.text = str(old[8] or 0)
-            note.text = old[10] or ""
-
-        # مزامنة تلقائية لمبلغ المستفيد عند كتابة مبلغ المحوّل إذا كان حقل المستفيد فارغاً
-        def sync_amount2(instance_input, value):
-            if not amount2.text.strip() or amount2.text == getattr(instance_input, "_last_synced", ""):
-                amount2.text = value
-                instance_input._last_synced = value
-
-        amount1.bind(text=sync_amount2)
-
-        fields = [
-            self.label("العميل المحوّل (المبلغ عليه)", 14, DARK, dp(26)),
-            c1,
-            self.label("مبلغ وعملة المحوّل", 14, DARK, dp(26)),
-            amount1,
-            currency1,
-            self.label("العميل المستفيد (المبلغ له)", 14, DARK, dp(26)),
-            c2,
-            self.label("مبلغ وعملة المستفيد", 14, DARK, dp(26)),
-            amount2,
-            currency2,
-            self.label("أجور المحوّل واتجاهها (عليه / له)", 14, DARK, dp(26)),
-            fee1,
-            dir1,
-            self.label("أجور المستفيد واتجاهها (عليه / له)", 14, DARK, dp(26)),
-            fee2,
-            dir2,
-            self.label("ملاحظات", 14, DARK, dp(26)),
-            note,
-        ]
-        scroll = ScrollView(do_scroll_x=False)
-        inner = GridLayout(cols=1, spacing=dp(5), padding=dp(2), size_hint_y=None)
-        inner.bind(minimum_height=inner.setter("height"))
-        for w in fields:
-            inner.add_widget(w)
-        scroll.add_widget(inner)
-        box.add_widget(scroll)
-
-        def save(btn):
-            id1 = display_to_id.get(c1.text)
-            id2 = display_to_id.get(c2.text)
-            if id1 is None or id2 is None or id1 == id2:
-                self.message("اختر عميلين مختلفين")
-                return
+    def transfer_form(self,*_,edit_id=None):
+        rows=self.customers()
+        if len(rows)<2: self.msg('يلزم وجود عميلين على الأقل'); return
+        s1,m1=self.customer_spinner(); s2,m2=self.customer_spinner()
+        a1=self.field('المبلغ على المرسل',True); c1=self.spin(); a2=self.field('المبلغ للمستفيد',True); c2=self.spin()
+        f1=self.field('أجور المرسل (اختياري)',True); d1=self.spin(ar('عليه'),(ar('عليه'),ar('له')))
+        f2=self.field('أجور المستفيد (اختياري)',True); d2=self.spin(ar('عليه'),(ar('عليه'),ar('له')))
+        rate=self.field('سعر EUR/USD لهذه العملية',True); rate.text=str(self.rate()); note=self.field('ملاحظات')
+        if edit_id:
+            with self.db_session() as db: old=db.execute('SELECT sender_id,receiver_id,sender_amount,sender_currency,receiver_amount,receiver_currency,fee_sender,fee_sender_direction,fee_receiver,fee_receiver_direction,rate,note FROM customer_transfers WHERE id=?',(edit_id,)).fetchone()
+            if not old: self.msg('العملية غير موجودة'); return
+            for spn,mp,cid in ((s1,m1,old[0]),(s2,m2,old[1])):
+                spn.text=next((k for k,v in mp.items() if v==cid),spn.text)
+            a1.text=str(old[2]); c1.text=old[3]; a2.text=str(old[4]); c2.text=old[5]; f1.text=str(old[6]); d1.text=ar(old[7]); f2.text=str(old[8]); d2.text=ar(old[9]); rate.text=str(old[10]); note.set_raw_text(old[11] or '') if isinstance(note,ArabicTextInput) else setattr(note,'text',old[11] or '')
+        box=BoxLayout(orientation='vertical',padding=dp(8),spacing=dp(4)); scroll,items=self.scroll()
+        for w in (self.label('المرسل',13),s1,self.label('مبلغ المرسل',13),a1,c1,self.label('المستفيد',13),s2,self.label('مبلغ المستفيد',13),a2,c2,f1,d1,f2,d2,rate,note): items.add_widget(w)
+        box.add_widget(scroll); p=self.popup(box,.96)
+        def save(*_):
             try:
-                val1 = float(amount1.text)
-                val2 = float(amount2.text if amount2.text.strip() else amount1.text)
-                f1 = float(fee1.text or 0)
-                f2 = float(fee2.text or 0)
-                if val1 <= 0 or val2 <= 0 or f1 < 0 or f2 < 0:
-                    raise ValueError
-            except ValueError:
-                self.message("تحقق من المبالغ والأجور، يجب أن تكون قيماً صحيحة")
-                return
+                id1=m1[s1.text]; id2=m2[s2.text]; x=float(a1.text); y=float(a2.text); z=float(f1.text or 0); q=float(f2.text or 0); rr=float(rate.text)
+                if id1==id2 or min(x,y,rr)<=0 or min(z,q)<0: raise ValueError
+            except Exception: self.msg('تحقق من البيانات واختر عميلين مختلفين'); return
+            profit=self.usd(x,c1.text,rr)-self.usd(y,c2.text,rr)+self.usd(z,c1.text,rr)*(1 if d1.text==ar('عليه') else -1)+self.usd(q,c2.text,rr)*(1 if d2.text==ar('عليه') else -1)
+            vals=(id1,id2,x,c1.text,y,c2.text,z,q,('عليه' if d1.text==ar('عليه') else 'له'),('عليه' if d2.text==ar('عليه') else 'له'),rr,profit,self.value(note).strip())
+            with self.db_session() as db:
+                if edit_id: db.execute('UPDATE customer_transfers SET sender_id=?,receiver_id=?,sender_amount=?,sender_currency=?,receiver_amount=?,receiver_currency=?,fee_sender=?,fee_receiver=?,fee_sender_direction=?,fee_receiver_direction=?,rate=?,profit_usd=?,note=? WHERE id=?',vals+(edit_id,))
+                else: db.execute('INSERT INTO customer_transfers(sender_id,receiver_id,sender_amount,sender_currency,receiver_amount,receiver_currency,fee_sender,fee_receiver,fee_sender_direction,fee_receiver_direction,rate,profit_usd,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',vals+(stamp(),))
+            p.dismiss(); self.transfer_list()
+        box.add_widget(self.button('حفظ التحويل',save,GREEN,WHITE))
 
-            db2 = self.connect()
-            data = (
-                id1,
-                id2,
-                val1,
-                currency1.text,
-                val1,
-                currency1.text,
-                val2,
-                currency2.text,
-                f1,
-                direction_to_raw.get(dir1.text, "عليه"),
-                f2,
-                direction_to_raw.get(dir2.text, "له"),
-                note.text.strip(),
-            )
-            if editing:
-                db2.execute("""
-                    UPDATE transfers
-                    SET customer1=?, customer2=?, amount=?, currency=?,
-                        amount1=?, currency1=?, amount2=?, currency2=?,
-                        fee1=?, fee1_direction=?, fee2=?, fee2_direction=?, note=?
-                    WHERE id=?
-                """, data + (transfer_id,))
-            else:
-                db2.execute("""
-                    INSERT INTO transfers (
-                        customer1, customer2, amount, currency,
-                        amount1, currency1, amount2, currency2,
-                        fee1, fee1_direction, fee2, fee2_direction, note, created_at
-                    )
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, data + (now_text(),))
-            db2.commit()
-            db2.close()
-            p.dismiss()
-            if owner_id is not None:
-                self.customer_details(owner_id)
-            else:
-                self.transfer_list()
-            self.message("تم حفظ التحويل وتحديث حسابي العميلين")
+    def transfer_list(self,*_):
+        self.page('سجل التحويلات'); s,g=self.scroll()
+        with self.db_session() as db: rows=db.execute('SELECT t.id,a.name,b.name,t.sender_amount,t.sender_currency,t.receiver_amount,t.receiver_currency,t.profit_usd,t.created_at FROM customer_transfers t JOIN customers a ON a.id=t.sender_id JOIN customers b ON b.id=t.receiver_id ORDER BY t.id DESC').fetchall()
+        for r in rows:
+            box=BoxLayout(orientation='vertical',size_hint_y=None,height=dp(88),spacing=dp(2))
+            box.add_widget(self.label(f'المرسل: {r[1]}  |  المستفيد: {r[2]}',14,NAVY,dp(27)))
+            box.add_widget(self.label(f'{r[3]:g} {r[4]} → {r[5]:g} {r[6]} | الربح: {r[7]:.2f} USD',12,DARK,dp(25)))
+            row=BoxLayout(size_hint_y=None,height=dp(35)); row.add_widget(self.button('تعديل',lambda *_ ,i=r[0]:self.transfer_form(edit_id=i),height=dp(34))); row.add_widget(self.button('حذف',lambda *_ ,i=r[0]:self.delete_transfer(i),RED,WHITE,dp(34))); box.add_widget(row); g.add_widget(box)
+        self.root_box.add_widget(s)
+    def delete_transfer(self,i):
+        self.confirm('حذف التحويل وإلغاء أثره على أرصدة العملاء؟',lambda:self._delete_transfer(i))
+    def _delete_transfer(self,i):
+        with self.db_session() as db: db.execute('DELETE FROM customer_transfers WHERE id=?',(i,))
+        self.transfer_list()
 
-        box.add_widget(self.button("حفظ التحويل", save, GREEN, WHITE, dp(50)))
-        p = self.popup(box, 0.94)
-
-    def transfer_list(self):
-        self.page("سجل التحويلات")
-        scroll, items = self.make_scroll()
-        db = self.connect()
-        rows = db.execute("""
-            SELECT t.id, c1.name, c2.name,
-                   COALESCE(t.amount1, t.amount), COALESCE(t.currency1, t.currency),
-                   COALESCE(t.amount2, t.amount), COALESCE(t.currency2, t.currency),
-                   t.created_at
-            FROM transfers t
-            LEFT JOIN customers c1 ON c1.id=t.customer1
-            LEFT JOIN customers c2 ON c2.id=t.customer2
-            ORDER BY t.id DESC
-        """).fetchall()
-        db.close()
-
-        for tid, n1, n2, a1, cur1, a2, cur2, date in rows:
-            items.add_widget(
-                self.button(
-                    f"{n1 or '؟'} ({format(a1, '.2f')} {cur1}) ← {n2 or '؟'} ({format(a2, '.2f')} {cur2})\n{date}",
-                    lambda x, transfer_id=tid: self.transfer_details(transfer_id),
-                    WHITE,
-                    NAVY,
-                    dp(72),
-                )
-            )
-        if not rows:
-            items.add_widget(self.label("لا توجد تحويلات", 16))
-        self.root_box.add_widget(scroll)
-        self.root_box.add_widget(
-            self.button("إضافة تحويل جديد", self.transfer_form, GREEN, WHITE, dp(50))
-        )
-
-    def transfer_details(self, transfer_id, owner_id=None):
-        db = self.connect()
-        row = db.execute("""
-            SELECT t.customer1, t.customer2, c1.name, c2.name,
-                   COALESCE(t.amount1, t.amount), COALESCE(t.currency1, t.currency),
-                   COALESCE(t.amount2, t.amount), COALESCE(t.currency2, t.currency),
-                   t.fee1, t.fee1_direction, t.fee2, t.fee2_direction, t.note, t.created_at
-            FROM transfers t
-            LEFT JOIN customers c1 ON c1.id=t.customer1
-            LEFT JOIN customers c2 ON c2.id=t.customer2
-            WHERE t.id=?
-        """, (transfer_id,)).fetchone()
-        db.close()
-        if not row:
-            self.message("التحويل غير موجود")
-            return
-
-        c1, c2, n1, n2, a1, cur1, a2, cur2, f1, d1, f2, d2, note, date = row
-        box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(6))
-        box.add_widget(self.label("تفاصيل التحويل", 20, NAVY, dp(34)))
-        box.add_widget(self.label(f"المحوّل (عليه): {n1} — {format(a1, '.2f')} {cur1}", 15, DARK, dp(30)))
-        box.add_widget(self.label(f"المستفيد (له): {n2} — {format(a2, '.2f')} {cur2}", 15, DARK, dp(30)))
-        box.add_widget(self.label(f"أجور المحوّل: {f1} {cur1} ({d1})", 14, DARK, dp(28)))
-        box.add_widget(self.label(f"أجور المستفيد: {f2} {cur2} ({d2})", 14, DARK, dp(28)))
-        box.add_widget(self.label("التاريخ: " + date, 13, GRAY, dp(26)))
-        if note:
-            box.add_widget(self.label(note, 14, DARK, dp(30)))
-
-        def after_change():
-            if owner_id is not None:
-                self.customer_details(owner_id)
-            else:
-                self.transfer_list()
-
-        def remove():
-            db2 = self.connect()
-            db2.execute("DELETE FROM transfers WHERE id=?", (transfer_id,))
-            db2.commit()
-            db2.close()
-            after_change()
-            self.message("تم حذف التحويل وتحديث حسابي العميلين")
-
-        box.add_widget(
-            self.button(
-                "تعديل التحويل",
-                lambda x: (
-                    p.dismiss(),
-                    self.transfer_form(transfer_id=transfer_id, owner_id=owner_id),
-                ),
-                height=dp(48),
-            )
-        )
-        box.add_widget(
-            self.button(
-                "حذف التحويل",
-                lambda x: (
-                    p.dismiss(),
-                    self.confirm("حذف التحويل من حسابي العميلين؟", remove),
-                ),
-                RED,
-                WHITE,
-                dp(48),
-            )
-        )
-        p = self.popup(box, 0.8)
-
-    # -----------------------------------------------------
-    # الديون المتفرقة (مع الصندوق واختيار عميل آخر)
-    # -----------------------------------------------------
-    def extra_debts_page(self, instance=None):
-        self.page("الديون المتفرقة")
-        self.root_box.add_widget(
-            self.button("إضافة دين متفرق", self.extra_debt_form, GREEN, WHITE, dp(50))
-        )
-        scroll, items = self.make_scroll()
-        db = self.connect()
-        rows = db.execute("""
-            SELECT d.id, d.person, c.name, d.amount, d.currency, d.direction, d.cash_effect, d.note, d.created_at
-            FROM extra_debts d
-            LEFT JOIN customers c ON c.id = d.customer_id
-            ORDER BY d.id DESC
-        """).fetchall()
-        db.close()
-
-        for row in rows:
-            did, person, cname, amount, currency, direction, cash_eff, note, date = row
-            cust_part = f" | عميل: {cname}" if cname else ""
-            cash_part = f" | {CASH_EFFECTS.get(cash_eff, '')}" if cash_eff != "none" else ""
-            text = (
-                f"{person}{cust_part}\n"
-                f"{format(amount, '.2f')} {currency} | {direction}{cash_part} | {date}"
-            )
-            if note:
-                text += "\n" + note
-            items.add_widget(
-                self.button(
-                    text,
-                    lambda x, debt_id=did: self.extra_debt_details(debt_id),
-                    WHITE,
-                    NAVY,
-                    dp(84),
-                )
-            )
-        if not rows:
-            items.add_widget(self.label("لا توجد ديون متفرقة", 16))
-        self.root_box.add_widget(scroll)
-
-    def extra_debt_form(self, instance=None, debt_id=None):
-        editing = debt_id is not None
-        old = None
-        if editing:
-            db = self.connect()
-            old = db.execute("""
-                SELECT person, customer_id, amount, currency, direction, cash_effect, note
-                FROM extra_debts WHERE id=?
-            """, (debt_id,)).fetchone()
-            db.close()
-            if not old:
-                self.message("الدين غير موجود")
-                return
-
-        customers = self.get_customers()
-        no_cust_label = "بدون عميل مرتبط"
-        cust_raw_values = [no_cust_label] + [name for _, name in customers]
-        cust_disp_values = [ar(v) for v in cust_raw_values]
-        cust_disp_to_id = {ar(name): cid for cid, name in customers}
-        cust_disp_to_id[ar(no_cust_label)] = None
-
-        init_cust_id = old[1] if editing else None
-        init_cust_name = dict(customers).get(init_cust_id, no_cust_label)
-
-        direction_values = [ar("له"), ar("عليه")]
-        direction_to_raw = {ar("له"): "له", ar("عليه"): "عليه"}
-        initial_dir = old[4] if editing else "له"
-
-        cash_raw_values = list(CASH_EFFECTS.values())
-        cash_disp_values = [ar(v) for v in cash_raw_values]
-        cash_disp_to_key = {ar(v): k for k, v in CASH_EFFECTS.items()}
-        initial_cash_label = CASH_EFFECTS.get(old[5] if editing else "none", CASH_EFFECTS["none"])
-
-        box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(6))
-        person = self.input_field("اسم الشخص أو الجهة")
-        cust_spinner = Spinner(
-            text=ar(init_cust_name),
-            values=cust_disp_values,
-            option_cls=ArabicSpinnerOption,
-            size_hint_y=None,
-            height=dp(44),
-            color=NAVY,
-            **self._font_kwargs(),
-        )
-        amount = self.input_field("المبلغ", True)
-        currency = self.currency_spinner(old[3] if editing else "USD")
-        direction = Spinner(
-            text=ar(initial_dir),
-            values=direction_values,
-            option_cls=ArabicSpinnerOption,
-            size_hint_y=None,
-            height=dp(44),
-            color=NAVY,
-            **self._font_kwargs(),
-        )
-        cash_spinner = Spinner(
-            text=ar(initial_cash_label),
-            values=cash_disp_values,
-            option_cls=ArabicSpinnerOption,
-            size_hint_y=None,
-            height=dp(44),
-            color=NAVY,
-            **self._font_kwargs(),
-        )
-        note = self.input_field("ملاحظات")
-
-        if editing:
-            person.text, amount.text, note.text = old[0], str(old[2]), old[6] or ""
-
-        fields = [
-            self.label("اسم الشخص أو الجهة", 14, DARK, dp(24)),
-            person,
-            self.label("ربط بعميل آخر (اختياري)", 14, DARK, dp(24)),
-            cust_spinner,
-            self.label("المبلغ والعملة", 14, DARK, dp(24)),
-            amount,
-            currency,
-            self.label("اتجاه الدين", 14, DARK, dp(24)),
-            direction,
-            self.label("أثر الصندوق", 14, DARK, dp(24)),
-            cash_spinner,
-            self.label("ملاحظات", 14, DARK, dp(24)),
-            note,
-        ]
-        scroll = ScrollView(do_scroll_x=False)
-        inner = GridLayout(cols=1, spacing=dp(5), padding=dp(2), size_hint_y=None)
-        inner.bind(minimum_height=inner.setter("height"))
-        for w in fields:
-            inner.add_widget(w)
-        scroll.add_widget(inner)
-        box.add_widget(scroll)
-
-        def save(btn):
-            if not person.text.strip():
-                self.message("أدخل اسم الشخص أو الجهة")
-                return
+    def internal_form(self,*_,edit_id=None):
+        rows=self.customers()
+        if not rows: self.msg('أضف عميلاً أولاً'); return
+        sender,mp=self.customer_spinner(); ben=self.field('اسم المستفيد'); a=self.field('المبلغ على المرسل',True); c=self.spin(); da=self.field('مبلغ التسليم الفعلي',True); dc=self.spin(); fee=self.field('أجور الحوالة',True); rate=self.field('سعر EUR/USD لهذه العملية',True); rate.text=str(self.rate()); note=self.field('ملاحظات')
+        if edit_id:
+            with self.db_session() as db: old=db.execute("SELECT sender_id,beneficiary,sender_amount,sender_currency,delivery_amount,delivery_currency,fee,rate,note,status FROM internal_transfers WHERE id=?",(edit_id,)).fetchone()
+            if not old or old[9]=='cancelled': self.msg('لا يمكن تعديل حوالة ملغاة'); return
+            sender.text=next((k for k,v in mp.items() if v==old[0]),sender.text); ben.set_raw_text(old[1]) if isinstance(ben,ArabicTextInput) else setattr(ben,'text',old[1]); a.text=str(old[2]); c.text=old[3]; da.text=str(old[4]); dc.text=old[5]; fee.text=str(old[6]); rate.text=str(old[7]); note.set_raw_text(old[8] or '') if isinstance(note,ArabicTextInput) else setattr(note,'text',old[8] or '')
+        box=BoxLayout(orientation='vertical',padding=dp(8),spacing=dp(4)); scroll,items=self.scroll()
+        for w in (sender,ben,a,c,da,dc,fee,rate,note): items.add_widget(w)
+        box.add_widget(scroll); box.add_widget(self.label('لا يُخصم مبلغ التسليم من الصندوق إلا عند تأكيد التسليم.',12,GOLD,dp(28))); p=self.popup(box,.95)
+        def save(*_):
             try:
-                val = float(amount.text)
-                if val <= 0:
-                    raise ValueError
-            except ValueError:
-                self.message("أدخل مبلغاً صحيحاً")
-                return
-
-            selected_cust_id = cust_disp_to_id.get(cust_spinner.text)
-            raw_dir = direction_to_raw.get(direction.text, "له")
-            raw_cash = cash_disp_to_key.get(cash_spinner.text, "none")
-
-            db2 = self.connect()
-            if editing:
-                db2.execute("""
-                    UPDATE extra_debts
-                    SET person=?, customer_id=?, amount=?, currency=?, direction=?, cash_effect=?, note=?
-                    WHERE id=?
-                """, (person.text.strip(), selected_cust_id, val, currency.text, raw_dir, raw_cash, note.text.strip(), debt_id))
+                sid=mp[sender.text]; x=float(a.text); y=float(da.text); f=float(fee.text or 0); rr=float(rate.text)
+                if not self.value(ben).strip() or min(x,y,rr)<=0 or f<0: raise ValueError
+            except Exception: self.msg('تحقق من بيانات الحوالة'); return
+            profit=self.usd(x+f,c.text,rr)-self.usd(y,dc.text,rr)
+            vals=(sid,x,c.text,y,dc.text,f,self.value(ben).strip(),rr,profit,self.value(note).strip())
+            with self.db_session() as db:
+                if edit_id: db.execute("UPDATE internal_transfers SET sender_id=?,sender_amount=?,sender_currency=?,delivery_amount=?,delivery_currency=?,fee=?,beneficiary=?,rate=?,profit_usd=?,note=? WHERE id=? AND status<>'cancelled'",(sid,x,c.text,y,dc.text,f,self.value(ben).strip(),rr,profit,self.value(note).strip(),edit_id))
+                else: db.execute("INSERT INTO internal_transfers(sender_id,sender_amount,sender_currency,delivery_amount,delivery_currency,fee,beneficiary,rate,profit_usd,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",vals+(stamp(),))
+            p.dismiss(); self.pending_page()
+        box.add_widget(self.button('حفظ الحوالة',save,GREEN,WHITE))
+    def pending_page(self,*_):
+        self.page('الحوالات الداخلية'); s,g=self.scroll()
+        with self.db_session() as db: rows=db.execute("SELECT i.id,c.name,i.beneficiary,i.sender_amount,i.sender_currency,i.delivery_amount,i.delivery_currency,i.fee,i.status,i.profit_usd FROM internal_transfers i JOIN customers c ON c.id=i.sender_id WHERE i.status<>'cancelled' ORDER BY i.id DESC").fetchall()
+        for r in rows:
+            box=BoxLayout(orientation='vertical',size_hint_y=None,height=dp(116),spacing=dp(2))
+            box.add_widget(self.label(f'المرسل: {r[1]}  |  المستفيد: {r[2]}  |  الحالة: {r[8]}',14,NAVY,dp(26)))
+            box.add_widget(self.label(f'على المرسل: {r[3]:g} {r[4]} + أجور {r[7]:g} | التسليم: {r[5]:g} {r[6]}',12,DARK,dp(25)))
+            row=BoxLayout(size_hint_y=None,height=dp(36),spacing=dp(3))
+            if r[8]=='pending':
+                row.add_widget(self.button('تسليم',lambda *_ ,i=r[0]:self.deliver(i),GREEN,WHITE,dp(34)))
+                row.add_widget(self.button('تعديل',lambda *_ ,i=r[0]:self.internal_form(edit_id=i),height=dp(34)))
+                row.add_widget(self.button('إلغاء',lambda *_ ,i=r[0]:self.cancel_internal(i),RED,WHITE,dp(34)))
             else:
-                db2.execute("""
-                    INSERT INTO extra_debts (person, customer_id, amount, currency, direction, cash_effect, note, created_at)
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-                """, (person.text.strip(), selected_cust_id, val, currency.text, raw_dir, raw_cash, note.text.strip(), now_text()))
-            db2.commit()
-            db2.close()
-            p.dismiss()
-            self.extra_debts_page()
+                row.add_widget(self.button('إلغاء التسليم',lambda *_ ,i=r[0]:self.reverse_delivery(i),RED,WHITE,dp(34)))
+            box.add_widget(row); g.add_widget(box)
+        self.root_box.add_widget(s)
+    def deliver(self,i):
+        def go():
+            with self.db_session() as db:
+                cur=db.execute("UPDATE internal_transfers SET status='delivered',delivered_at=? WHERE id=? AND status='pending'",(stamp(),i))
+                if cur.rowcount!=1: raise ValueError('status')
+            self.pending_page(); self.msg('تم تأكيد التسليم وخصم المبلغ من الصندوق المحلي مرة واحدة')
+        try: self.confirm('تأكيد تسليم الحوالة؟ سيُخصم مبلغ التسليم من الصندوق المحلي.',go)
+        except Exception: self.msg('تعذر التسليم')
+    def reverse_delivery(self,i):
+        def go():
+            with self.db_session() as db:
+                cur=db.execute("UPDATE internal_transfers SET status='pending',delivered_at=NULL WHERE id=? AND status='delivered'",(i,))
+                if cur.rowcount!=1: return
+            self.pending_page(); self.msg('تم عكس خصم الصندوق وإعادة الحوالة إلى معلقة')
+        self.confirm('إلغاء تأكيد التسليم؟ سيُعاد مبلغ التسليم إلى الصندوق.',go)
+    def cancel_internal(self,i):
+        def go():
+            with self.db_session() as db: db.execute("UPDATE internal_transfers SET status='cancelled' WHERE id=? AND status='pending'",(i,))
+            self.pending_page()
+        self.confirm('إلغاء الحوالة المعلقة؟',go)
 
-        box.add_widget(self.button("حفظ", save, GREEN, WHITE, dp(50)))
-        p = self.popup(box, 0.92)
+    def reports(self,*_):
+        self.page('الأرباح والخسائر')
+        with self.db_session() as db:
+            t=db.execute('SELECT COALESCE(SUM(profit_usd),0) FROM customer_transfers').fetchone()[0]
+            i=db.execute("SELECT COALESCE(SUM(profit_usd),0) FROM internal_transfers WHERE status='delivered'").fetchone()[0]
+            count=db.execute("SELECT COUNT(*) FROM internal_transfers WHERE status='pending'").fetchone()[0]
+        self.root_box.add_widget(self.label(f'ربح/خسارة التحويل بين العملاء: {t:,.2f} USD',17,GREEN if t>=0 else RED,dp(55)))
+        self.root_box.add_widget(self.label(f'ربح/خسارة الحوالات المسلّمة: {i:,.2f} USD',17,GREEN if i>=0 else RED,dp(55)))
+        self.root_box.add_widget(self.label(f'الإجمالي المحقق: {t+i:,.2f} USD',21,NAVY,dp(60)))
+        self.root_box.add_widget(self.label(f'الحوالات المعلقة غير محتسبة: {count}',13,GRAY,dp(38)))
+        self.root_box.add_widget(self.label('القبض والدفع تسوية أرصدة وليسا ربحاً. لا توجد إعادة تقييم أو عمليات صرافة في هذه النسخة.',12,GRAY,dp(58)))
 
-    def extra_debt_details(self, debt_id):
-        db = self.connect()
-        row = db.execute("""
-            SELECT d.person, c.name, d.amount, d.currency, d.direction, d.cash_effect, d.note, d.created_at
-            FROM extra_debts d
-            LEFT JOIN customers c ON c.id = d.customer_id
-            WHERE d.id=?
-        """, (debt_id,)).fetchone()
-        db.close()
-        if not row:
-            self.message("الدين غير موجود")
-            return
-        person, cname, amount, currency, direction, cash_eff, note, date = row
-        box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(6))
-        box.add_widget(self.label(person, 19, NAVY, dp(34)))
-        if cname:
-            box.add_widget(self.label("العميل المرتبط: " + cname, 15, BLUE, dp(28)))
-        box.add_widget(self.label(format(amount, ".2f") + " " + currency, 17, DARK, dp(32)))
-        box.add_widget(self.label("الاتجاه: " + direction, 15, DARK, dp(28)))
-        box.add_widget(self.label("أثر الصندوق: " + CASH_EFFECTS.get(cash_eff, cash_eff), 14, DARK, dp(28)))
-        box.add_widget(self.label("التاريخ: " + date, 13, GRAY, dp(24)))
-        if note:
-            box.add_widget(self.label(note, 14, DARK, dp(28)))
+    def backup(self,*_):
+        try:
+            os.makedirs(self.backup_dir,exist_ok=True); path=os.path.join(self.backup_dir,'boodes_clean_'+datetime.now().strftime('%Y%m%d_%H%M%S')+'.db')
+            with self.db_session() as db:
+                dest=sqlite3.connect(path); db.backup(dest); dest.close()
+            self.msg('تم إنشاء النسخة الاحتياطية:\n'+path)
+        except Exception as e: self.msg('تعذر إنشاء النسخة: '+str(e))
+    def export_excel(self,*_):
+        if Workbook is None: self.msg('مكتبة openpyxl غير مثبتة'); return
+        try:
+            os.makedirs(self.export_dir,exist_ok=True); path=os.path.join(self.export_dir,'Boodes_Report_'+datetime.now().strftime('%Y%m%d_%H%M%S')+'.xlsx')
+            wb=Workbook(); ws=wb.active; ws.title='العملاء'; ws.append(['ID','اسم العميل','USD','EUR'])
+            for cid,name in self.customers(): ws.append([cid,name,self.balance(cid,'USD'),self.balance(cid,'EUR')])
+            ws2=wb.create_sheet('الأرباح'); ws2.append(['النوع','الربح USD'])
+            with self.db_session() as db:
+                ws2.append(['تحويل بين العملاء',db.execute('SELECT COALESCE(SUM(profit_usd),0) FROM customer_transfers').fetchone()[0]])
+                ws2.append(['حوالات مسلّمة',db.execute("SELECT COALESCE(SUM(profit_usd),0) FROM internal_transfers WHERE status='delivered'").fetchone()[0]])
+            wb.save(path); self.msg('تم تصدير التقرير:\n'+path)
+        except Exception as e: self.msg('تعذر التصدير: '+str(e))
 
-        def remove():
-            db2 = self.connect()
-            db2.execute("DELETE FROM extra_debts WHERE id=?", (debt_id,))
-            db2.commit()
-            db2.close()
-            self.extra_debts_page()
-
-        box.add_widget(
-            self.button(
-                "تعديل",
-                lambda x: (p.dismiss(), self.extra_debt_form(debt_id=debt_id)),
-                height=dp(48),
-            )
-        )
-        box.add_widget(
-            self.button(
-                "حذف",
-                lambda x: (p.dismiss(), self.confirm("هل تريد حذف هذا الدين؟", remove)),
-                RED,
-                WHITE,
-                dp(48),
-            )
-        )
-        p = self.popup(box, 0.72)
-
-    # -----------------------------------------------------
-    # الصندوق والتقارير
-    # -----------------------------------------------------
-    def cashbox(self, instance=None):
-        self.page("الصندوق")
-        self.root_box.add_widget(self.label("أرصدة الصندوق حسب العملة", 18, NAVY))
-        scroll, items = self.make_scroll()
-        db = self.connect()
-        for currency in CURRENCIES:
-            received, paid = self.cashbox_totals(currency, db)
-            net = received - paid
-            summary = (
-                f"{currency} — الرصيد: {format(net, '.2f')}\n"
-                f"المقبوض (+): {format(received, '.2f')} | المدفوع (-): {format(paid, '.2f')}"
-            )
-            color = GREEN if net >= 0 else RED
-            items.add_widget(self.label(summary, 16, color, dp(64)))
-        db.close()
-        self.root_box.add_widget(scroll)
-
-    def reports(self, instance=None):
-        self.page("التقارير")
-        scroll, items = self.make_scroll()
-        db = self.connect()
-        customers = db.execute("SELECT id, name FROM customers ORDER BY name").fetchall()
-
-        items.add_widget(self.label("إجمالي أرصدة العملاء", 18, NAVY, dp(36)))
-        for currency in CURRENCIES:
-            total_bal = sum(self.balance(cid, currency, db) for cid, _ in customers)
-            items.add_widget(
-                self.label(f"{currency} : {format(total_bal, '.2f')}", 16, BLUE, dp(42))
-            )
-
-        db.close()
-        self.root_box.add_widget(scroll)
-
-
-if __name__ == "__main__":
-    AccountingApp().run()
+if __name__=='__main__': BoodesApp().run()
