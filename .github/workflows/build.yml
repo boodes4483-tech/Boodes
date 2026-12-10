@@ -53,13 +53,8 @@ jobs:
         run: |
           python -m venv .venv
           source .venv/bin/activate
-
           python -m pip install --upgrade pip setuptools wheel
-          python -m pip install \
-            buildozer \
-            Cython==0.29.36 \
-            virtualenv
-
+          python -m pip install buildozer Cython==0.29.36 virtualenv
           buildozer --version
           cython --version
 
@@ -68,11 +63,28 @@ jobs:
           test -f main.py
           test -f buildozer.spec
           test -f NotoNaskhArabic.ttf
+          test -d assets/icons
+          test -f assets/icons/cashbox.png
+          test -f assets/icons/base.png
 
-      - name: Clean old build
+      - name: Initialize Android SDK
         run: |
           source .venv/bin/activate
           buildozer android clean || true
+          SDK="$HOME/.buildozer/android/platform/android-sdk"
+          SDKMANAGER=$(find "$SDK" -type f -name sdkmanager | head -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager was not found."
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses || true
+          "$SDKMANAGER" --sdk_root="$SDK" "build-tools;35.0.0" "platform-tools" "platforms;android-35"
+          AIDL=$(find "$SDK/build-tools" -type f -name aidl | head -n 1)
+          if [ -z "$AIDL" ]; then
+            echo "ERROR: AIDL is still missing."
+            exit 1
+          fi
+          echo "AIDL found at: $AIDL"
 
       - name: Build Boodes APK
         run: |
@@ -83,43 +95,30 @@ jobs:
       - name: Verify APK archive
         run: |
           set -e
-
           APK=$(find bin -maxdepth 1 -name "*.apk" | head -n 1)
-
           if [ -z "$APK" ]; then
             echo "ERROR: APK not found"
             exit 1
           fi
-
           echo "APK: $APK"
           ls -lh "$APK"
           unzip -t "$APK"
-
           sha256sum "$APK" | tee apk-sha256.txt
 
       - name: Verify APK signature and package
         run: |
           set -e
-
           APK=$(find bin -maxdepth 1 -name "*.apk" | head -n 1)
           SDK="$HOME/.buildozer/android/platform/android-sdk"
-
-          APKSIGNER=$(find "$SDK/build-tools" \
-            -type f -name apksigner | sort -V | tail -n 1)
-
-          AAPT=$(find "$SDK/build-tools" \
-            -type f -name aapt | sort -V | tail -n 1)
-
+          APKSIGNER=$(find "$SDK/build-tools" -type f -name apksigner | sort -V | tail -n 1)
+          AAPT=$(find "$SDK/build-tools" -type f -name aapt | sort -V | tail -n 1)
           if [ -z "$APKSIGNER" ] || [ -z "$AAPT" ]; then
             echo "ERROR: Android verification tools not found"
             exit 1
           fi
-
           "$APKSIGNER" verify --verbose --print-certs "$APK"
-
           "$AAPT" dump badging "$APK" | tee apk-info.txt
-
-          echo "APK signature and package checks completed."
+          echo "APK verification completed."
 
       - name: Upload APK
         if: success()
