@@ -1,3 +1,4 @@
+
 name: Build Boodes APK
 
 on:
@@ -50,13 +51,42 @@ jobs:
 
       - name: Configure Android SDK
         run: |
-          SDK="$ANDROID_HOME"
-          echo "Android SDK: $SDK"
-          test -d "$SDK/platforms/android-35"
+          set -e
+
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+
+          if [ -z "$SDK" ]; then
+            echo "ERROR: Android SDK path not found"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+          BUILDOZER_SDK="$HOME/.buildozer/android/platform/android-sdk"
+
+          mkdir -p "$HOME/.buildozer/android/platform"
+
+          ln -sfn "$SDK" "$BUILDOZER_SDK"
+
+          mkdir -p "$BUILDOZER_SDK/tools/bin"
+
+          SDKMANAGER=$(find "$SDK/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found"
+            find "$SDK" -name sdkmanager
+            exit 1
+          fi
+
+          ln -sfn "$SDKMANAGER" "$BUILDOZER_SDK/tools/bin/sdkmanager"
+
+          test -x "$BUILDOZER_SDK/tools/bin/sdkmanager"
           test -x "$SDK/build-tools/35.0.0/aidl"
           test -x "$SDK/build-tools/35.0.0/aapt"
-          mkdir -p "$HOME/.buildozer/android/platform"
-          ln -sfn "$SDK" "$HOME/.buildozer/android/platform/android-sdk"
+
+          echo "Android SDK configured successfully"
+          echo "SDKMANAGER: $SDKMANAGER"
 
       - name: Verify environment
         run: |
@@ -65,6 +95,7 @@ jobs:
           python -c "import sys; assert sys.version_info[:2] == (3, 11)"
           echo "ANDROID_HOME=$ANDROID_HOME"
           echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          "$HOME/.buildozer/android/platform/android-sdk/tools/bin/sdkmanager" --version
 
       - name: Set up build environment
         run: |
@@ -98,10 +129,12 @@ jobs:
         run: |
           set -e
           APK=$(find bin -maxdepth 1 -name "*.apk" | head -n 1)
+
           if [ -z "$APK" ]; then
             echo "ERROR: APK not found"
             exit 1
           fi
+
           echo "APK: $APK"
           ls -lh "$APK"
           unzip -t "$APK"
@@ -110,16 +143,21 @@ jobs:
       - name: Verify APK signature and package
         run: |
           set -e
+
           APK=$(find bin -maxdepth 1 -name "*.apk" | head -n 1)
           SDK="$HOME/.buildozer/android/platform/android-sdk"
+
           APKSIGNER=$(find "$SDK/build-tools" -type f -name apksigner | sort -V | tail -n 1)
           AAPT=$(find "$SDK/build-tools" -type f -name aapt | sort -V | tail -n 1)
+
           if [ -z "$APKSIGNER" ] || [ -z "$AAPT" ]; then
             echo "ERROR: Android verification tools not found"
             exit 1
           fi
+
           "$APKSIGNER" verify --verbose --print-certs "$APK"
           "$AAPT" dump badging "$APK" | tee apk-info.txt
+
           echo "APK verification completed."
 
       - name: Upload APK
