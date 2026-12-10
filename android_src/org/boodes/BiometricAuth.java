@@ -1,7 +1,7 @@
 package org.boodes;
 
 import android.app.Activity;
-import android.app.BiometricPrompt;
+import android.hardware.biometrics.BiometricPrompt;
 import android.content.DialogInterface;
 import android.os.Build;
 import android.os.CancellationSignal;
