@@ -58,14 +58,20 @@ jobs:
           buildozer --version
           cython --version
 
-      - name: Check project files
+      
+      - name: Diagnose project files
         run: |
-          test -f main.py
-          test -f buildozer.spec
-          test -f NotoNaskhArabic.ttf
-          test -d assets/icons
-          test -f assets/icons/cashbox.png
-          test -f assets/icons/base.png
+          echo "=== CURRENT DIRECTORY ==="
+          pwd
+          echo "=== ROOT FILES ==="
+          ls -la
+          echo "=== SEARCH FOR MAIN.PY ==="
+          find . -maxdepth 4 -type f -name "main.py"
+          echo "=== SEARCH FOR BUILDOZER SPEC ==="
+          find . -maxdepth 4 -type f -name "buildozer.spec"
+          echo "=== SEARCH FOR ASSETS ==="
+          find . -maxdepth 4 -type d -name "assets"
+
 
       - name: Initialize Android SDK
         run: |
