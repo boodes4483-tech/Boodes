@@ -73,24 +73,7 @@ jobs:
           find . -maxdepth 4 -type d -name "assets"
 
 
-      - name: Initialize Android SDK
-        run: |
-          source .venv/bin/activate
-          buildozer android clean || true
-          SDK="$HOME/.buildozer/android/platform/android-sdk"
-          SDKMANAGER=$(find "$SDK" -type f -name sdkmanager | head -n 1)
-          if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager was not found."
-            exit 1
-          fi
-          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses || true
-          "$SDKMANAGER" --sdk_root="$SDK" "build-tools;35.0.0" "platform-tools" "platforms;android-35"
-          AIDL=$(find "$SDK/build-tools" -type f -name aidl | head -n 1)
-          if [ -z "$AIDL" ]; then
-            echo "ERROR: AIDL is still missing."
-            exit 1
-          fi
-          echo "AIDL found at: $AIDL"
+      
 
       - name: Build Boodes APK
         run: |
