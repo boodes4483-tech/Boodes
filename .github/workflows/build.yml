@@ -30,25 +30,6 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set Android SDK path
-        run: |
-          echo "ANDROID_SDK_ROOT=$HOME/.buildozer/android/platform/android-sdk" >> $GITHUB_ENV
-          echo "ANDROID_HOME=$HOME/.buildozer/android/platform/android-sdk" >> $GITHUB_ENV
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
-          accept-android-sdk-licenses: true
-
-      - name: Prepare SDK for Buildozer
-        run: |
-          SDK="$HOME/.buildozer/android/platform/android-sdk"
-          mkdir -p "$SDK/tools/bin"
-          ln -sf "$(command -v sdkmanager)" "$SDK/tools/bin/sdkmanager"
-          test -x "$SDK/build-tools/35.0.0/aidl"
-          "$SDK/build-tools/35.0.0/aidl" --version
-
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -62,11 +43,32 @@ jobs:
             cmake libltdl-dev \
             autoconf automake libtool pkg-config
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
+          accept-android-sdk-licenses: true
+
+      - name: Configure Android SDK
+        run: |
+          SDK="$ANDROID_HOME"
+          echo "Android SDK: $SDK"
+          test -d "$SDK/platforms/android-35"
+          test -x "$SDK/build-tools/35.0.0/aidl"
+          test -x "$SDK/build-tools/35.0.0/aapt"
+          mkdir -p "$HOME/.buildozer/android/platform"
+          ln -sfn "$SDK" "$HOME/.buildozer/android/platform/android-sdk"
+
       - name: Verify environment
         run: |
           python --version
           java -version
           python -c "import sys; assert sys.version_info[:2] == (3, 11)"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
 
       - name: Set up build environment
         run: |
