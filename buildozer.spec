@@ -1,4 +1,3 @@
-
 [app]
 
 title = Boodes
@@ -23,7 +22,9 @@ android.ndk = 25b
 android.archs = arm64-v8a
 android.accept_sdk_license = True
 
-[buildozer]
+android.add_src = android_src
+android.permissions = USE_BIOMETRIC
 
+[buildozer]
 log_level = 2
 warn_on_root = 1
