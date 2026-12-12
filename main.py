@@ -339,7 +339,7 @@ class BoodesApp(App):
         second = self.field('تأكيد كلمة المرور')
         first.password = True; second.password = True
         self.root_box.add_widget(first); self.root_box.add_widget(second)
-        self.root_box.add_widget(self.label('ستُحفظ كلمة المرور بشكل آمن، ولن تُخزّن كنص ظاهر.', 12, GRAY, dp(50)))
+        self.root_box.add_widget(self.label('ستُحفظ كلمة المرور مشفّرة ببصمة تحقق، ولن تُخزّن كنص ظاهر.', 12, GRAY, dp(50)))
         def save(*_):
             a, b = self.value(first), self.value(second)
             if len(a) < 6:
@@ -347,9 +347,10 @@ class BoodesApp(App):
             if a != b:
                 self.msg('كلمتا المرور غير متطابقتين'); return
             self._store_password(a)
+            self._save_setting('biometric_enabled', '0')
             self._unlocked = True; self._last_activity = time.monotonic()
             self.home()
-            self.msg('تم إنشاء كلمة المرور بنجاح.')
+            self.msg('تم إنشاء كلمة المرور. يمكنك تفعيل البصمة من صفحة الحماية.')
         self.root_box.add_widget(self.button('حفظ وفتح البرنامج', save, GREEN, WHITE, dp(54)))
 
     def show_lock_screen(self):
@@ -365,7 +366,59 @@ class BoodesApp(App):
                 password.text = ''
                 self.msg('كلمة المرور غير صحيحة')
         self.root_box.add_widget(self.button('فتح البرنامج', unlock, GREEN, WHITE, dp(54)))
-        self.root_box.add_widget(self.label('استخدم كلمة المرور لفتح البرنامج.', 12, GRAY, dp(42)))
+        if self._setting('biometric_enabled', '0') == '1' and self._biometric_supported():
+            self.root_box.add_widget(self.button('فتح بالبصمة', lambda *_: self._request_biometric('unlock'), GOLD, NAVY, dp(54)))
+        self.root_box.add_widget(self.label('يمكنك دائماً استخدام كلمة المرور إذا تعذرت البصمة.', 12, GRAY, dp(42)))
+
+    @staticmethod
+    def _biometric_supported():
+        try:
+            from jnius import autoclass
+            version = autoclass('android.os.Build$VERSION')
+            return int(version.SDK_INT) >= 28
+        except Exception:
+            return False
+
+    def _request_biometric(self, action):
+        if not self._biometric_supported():
+            self.msg('البصمة غير متاحة في هذا الإصدار من Android. استخدم كلمة المرور.'); return
+        try:
+            from jnius import autoclass, PythonJavaClass, java_method
+            app = self
+            class ResultCallback(PythonJavaClass):
+                __javainterfaces__ = ['org/boodes/BiometricAuth$Callback']
+                __javacontext__ = 'app'
+                @java_method('()V')
+                def onSuccess(self):
+                    Clock.schedule_once(lambda _dt: app._biometric_success(), 0)
+                @java_method('(ILjava/lang/String;)V')
+                def onError(self, code, message):
+                    Clock.schedule_once(lambda _dt: app._biometric_error(int(code), str(message)), 0)
+                @java_method('()V')
+                def onFailed(self):
+                    Clock.schedule_once(lambda _dt: app.msg('لم يتم التعرف على البصمة، حاول مرة أخرى.'), 0)
+            self._bio_action = action
+            self._bio_callback = ResultCallback()
+            activity = autoclass('org.kivy.android.PythonActivity').mActivity
+            helper = autoclass('org.boodes.BiometricAuth')
+            helper.authenticate(activity, self._bio_callback)
+        except Exception as exc:
+            self.msg('تعذر تشغيل نافذة البصمة. يمكنك فتح البرنامج بكلمة المرور. ' + str(exc))
+
+    def _biometric_success(self):
+        if self._bio_action == 'enable':
+            self._save_setting('biometric_enabled', '1')
+            self.msg('تم تفعيل فتح البرنامج بالبصمة.')
+            self.security_page()
+        elif self._bio_action == 'unlock':
+            self._unlocked = True; self._last_activity = time.monotonic(); self.home()
+        self._bio_callback = None
+
+    def _biometric_error(self, code, message):
+        # Android codes 10 and 13 are user cancellation / negative-button choice.
+        if code not in (10, 13, 5):
+            self.msg('تعذر التحقق بالبصمة. استخدم كلمة المرور. ' + message)
+        self._bio_callback = None
 
     def security_page(self, *_):
         if not self._unlocked:
@@ -388,7 +441,17 @@ class BoodesApp(App):
             current.text = ''; new.text = ''; confirm.text = ''
             self.msg('تم تغيير كلمة المرور بنجاح')
         self.root_box.add_widget(self.button('تغيير كلمة المرور', change, GREEN, WHITE))
-        self.root_box.add_widget(self.label('يفتح البرنامج بكلمة المرور فقط. القفل التلقائي يبقى فعالاً.', 12, GRAY, dp(48)))
+        enabled = self._setting('biometric_enabled', '0') == '1'
+        if enabled:
+            self.root_box.add_widget(self.button('إيقاف فتح البرنامج بالبصمة', lambda *_: self._disable_biometric(), RED, WHITE))
+        else:
+            self.root_box.add_widget(self.button('تفعيل البصمة (سيطلب تأكيدها)', lambda *_: self._request_biometric('enable'), GOLD, NAVY))
+        self.root_box.add_widget(self.label('إذا لم تتوفر بصمة مسجلة أو كان الجهاز لا يدعمها، استخدم كلمة المرور.', 12, GRAY, dp(48)))
+
+    def _disable_biometric(self):
+        self._save_setting('biometric_enabled', '0')
+        self.security_page()
+        self.msg('تم إيقاف فتح البرنامج بالبصمة. كلمة المرور ما زالت فعالة.')
 
     def connect(self):
         db=sqlite3.connect(self.db_path, timeout=20)
