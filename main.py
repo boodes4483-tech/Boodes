@@ -14,10 +14,15 @@ from kivy.uix.gridlayout import GridLayout
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.label import Label
 from kivy.uix.button import Button
+from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.image import Image as KivyImage
 from kivy.uix.textinput import TextInput
 from kivy.uix.popup import Popup
 from kivy.uix.spinner import Spinner, SpinnerOption
+
+class DashboardTile(ButtonBehavior, BoxLayout):
+    pass
+
 
 import arabic_reshaper
 from bidi.algorithm import get_display
@@ -383,29 +388,43 @@ class BoodesApp(App):
         return btn
 
     def icon_button(self, text, callback, icon_name, color=SILVER,
-                    text_color=NAVY, height=dp(68)):
-        """Large home-menu button with a bundled 3D icon."""
-        btn = Button(
-            text="", background_normal="", background_down="",
-            background_color=color, size_hint_y=None, height=height,
-        )
-        content = BoxLayout(orientation="vertical", spacing=dp(1),
-                           padding=[dp(3), dp(3), dp(3), dp(2)])
+                    text_color=NAVY, height=dp(92)):
+        """Clickable dashboard tile; its caption is always present, even without an image."""
+        tile = DashboardTile(orientation="vertical", spacing=dp(2),
+                         padding=[dp(5), dp(4), dp(5), dp(4)],
+                         size_hint_y=None, height=height)
+        with tile.canvas.before:
+            Color(*color)
+            bg = Rectangle(pos=tile.pos, size=tile.size)
+        tile.bind(pos=lambda obj, value: setattr(bg, "pos", value),
+                  size=lambda obj, value: setattr(bg, "size", value))
+
         icon_path = os.path.join(BASE_DIR, "assets", "icons", icon_name + ".png")
         if os.path.isfile(icon_path):
-            content.add_widget(KivyImage(
-                source=icon_path, size_hint=(1, 0.70),
-                allow_stretch=True, keep_ratio=True
-            ))
-        caption = Label(
-            text=ar(text), font_size=sp(13), color=text_color,
-            size_hint=(1, 0.30), halign="center", valign="middle", **self._fk()
-        )
+            visual = KivyImage(source=icon_path, size_hint=(1, 0.62),
+                               allow_stretch=True, keep_ratio=True)
+        else:
+            # Keep a visible icon placeholder until optional artwork is bundled.
+            symbols = {
+                "local_cashbox": "▣", "base_cashbox": "▤", "customers": "♙",
+                "receipt": "＋", "payment": "－", "opening_balance": "◫",
+                "exchange": "⇄", "exchange_log": "▤", "transfer": "⇆",
+                "transfer_log": "☷", "internal_transfer": "➜",
+                "pending_transfer": "◷", "reports": "▥", "excel": "XLS",
+                "backup": "▣", "restore": "↻",
+            }
+            visual = Label(text=symbols.get(icon_name, "◆"),
+                           font_size=sp(30), color=GOLD,
+                           size_hint=(1, 0.58), halign="center", valign="middle")
+        tile.add_widget(visual)
+
+        caption = Label(text=ar(text), font_size=sp(13), color=text_color,
+                        size_hint=(1, 0.42), halign="center", valign="middle",
+                        **self._fk())
         caption.bind(size=lambda obj, value: setattr(obj, "text_size", value))
-        content.add_widget(caption)
-        btn.add_widget(content)
-        btn.bind(on_press=callback)
-        return btn
+        tile.add_widget(caption)
+        tile.bind(on_press=callback)
+        return tile
 
     def input_field(self, hint, number=False):
         common = dict(
