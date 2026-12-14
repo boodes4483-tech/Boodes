@@ -103,26 +103,6 @@ BACKUP_DIR_DEFAULT = "/storage/emulated/0/Download/AccountingBackups"
 EXPORT_DIR_DEFAULT = "/storage/emulated/0/Download"
 
 
-class NumericTextInput(TextInput):
-    """Numeric field that normalizes Arabic/Persian digits to ASCII."""
-    DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
-
-    def insert_text(self, substring, from_undo=False):
-        value = substring.translate(self.DIGITS).replace("٫", ".").replace("،", ".").replace(",", ".")
-        allowed = "0123456789.-"
-        value = "".join(ch for ch in value if ch in allowed)
-        # Permit only one decimal point and a leading minus sign.
-        current = self.text
-        if "." in current and "." in value:
-            value = value.replace(".", "")
-        if "-" in value:
-            value = value.replace("-", "")
-            if not current and self.cursor_index() == 0:
-                value = "-" + value
-        if "-" in current:
-            value = value.replace("-", "")
-        return super().insert_text(value, from_undo=from_undo)
-
 class ArabicTextInput(TextInput):
     def __init__(self, **kwargs):
         initial = kwargs.pop("text", "")
@@ -357,8 +337,35 @@ class BoodesApp(App):
                 key TEXT PRIMARY KEY, value TEXT NOT NULL
             )
         """)
+        # Safe schema upgrades: preserve all existing accounting records.
+        cols = {row[1] for row in cur.execute("PRAGMA table_info(internal_transfers)").fetchall()}
+        if "profit_usd" not in cols:
+            cur.execute("ALTER TABLE internal_transfers ADD COLUMN profit_usd REAL DEFAULT 0")
+        if "eur_rate_used" not in cols:
+            cur.execute("ALTER TABLE internal_transfers ADD COLUMN eur_rate_used REAL")
+        transfer_cols = {row[1] for row in cur.execute("PRAGMA table_info(transfers)").fetchall()}
+        if "profit_usd" not in transfer_cols:
+            cur.execute("ALTER TABLE transfers ADD COLUMN profit_usd REAL DEFAULT 0")
+        if "eur_rate_used" not in transfer_cols:
+            cur.execute("ALTER TABLE transfers ADD COLUMN eur_rate_used REAL")
         db.commit()
         db.close()
+
+    def get_base_eur_rate(self, conn=None):
+        owns = conn is None
+        db = conn or self.connect()
+        row = db.execute("SELECT value FROM app_settings WHERE key='base_eur_usd'").fetchone()
+        if owns:
+            db.close()
+        try:
+            value = float(row[0]) if row else 0.0
+            return value if value > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def to_usd(amount, currency, eur_rate):
+        return float(amount) if currency == "USD" else float(amount) * float(eur_rate)
 
     def apply_theme(self, dark=False):
         global NAVY, BLUE, SILVER, LIGHT, WHITE, DARK, GREEN, RED, GRAY, ORANGE, GOLD
@@ -449,14 +456,13 @@ class BoodesApp(App):
     def input_field(self, hint, number=False):
         common = dict(
             hint_text=ar(hint), multiline=False,
+            input_filter="float" if number else None,
             font_size=sp(17), size_hint_y=None, height=dp(50),
             foreground_color=NAVY, background_normal="", background_active="",
             background_color=WHITE, cursor_color=NAVY, hint_text_color=GRAY,
             padding=[dp(12), dp(12)], halign="right", **self._fk(),
         )
-        if number:
-            return NumericTextInput(**common)
-        if not ARABIC_FONT:
+        if number or not ARABIC_FONT:
             return TextInput(**common)
         return ArabicTextInput(**common)
 
@@ -800,6 +806,15 @@ class BoodesApp(App):
                     SILVER, NAVY, dp(74),
                 ))
             self.root_box.add_widget(s4)
+
+        actions = GridLayout(cols=2, spacing=dp(6), size_hint_y=None, height=dp(52))
+        actions.add_widget(self.button(
+            "قبض", lambda x: self.rp_form(cid, RP_RECEIPT), SILVER, NAVY, dp(48)
+        ))
+        actions.add_widget(self.button(
+            "دفع", lambda x: self.rp_form(cid, RP_PAYMENT), SILVER, NAVY, dp(48)
+        ))
+        self.root_box.add_widget(actions)
 
         self.root_box.add_widget(self.button(
             "حذف العميل", lambda x: self.delete_customer(cid), RED, WHITE, dp(48)
@@ -1325,7 +1340,7 @@ class BoodesApp(App):
             old = db.execute("""
                 SELECT customer1, customer2, amount1, currency1,
                        amount2, currency2, fee1, fee1_direction,
-                       fee2, fee2_direction, note
+                       fee2, fee2_direction, note, eur_rate_used
                 FROM transfers WHERE id=?
             """, (transfer_id,)).fetchone()
             db.close()
@@ -1371,6 +1386,31 @@ class BoodesApp(App):
             size_hint_y=None, height=dp(42), color=NAVY, **self._fk(),
         )
         note = self.input_field("ملاحظات")
+        eur_rate_used = (old[11] if editing and old[11] else self.get_base_eur_rate())
+        profit_preview = self.label("ربح التحويل التقديري: —", 13, GREEN, dp(34))
+
+        def calc_customer_transfer_profit():
+            try:
+                if (cur1.text == "EUR" or cur2.text == "EUR") and not eur_rate_used:
+                    profit_preview.text = ar("احفظ سعر اليورو الأساس أولاً لحساب فرق التصريف")
+                    return None
+                er = eur_rate_used or 1.0
+                v1 = self.to_usd(float(self.ft(amt1)), cur1.text, er)
+                v2 = self.to_usd(float(self.ft(amt2)), cur2.text, er)
+                x1 = float(self.ft(fee1) or 0) * (1 if d1.text == ar("عليه") else -1)
+                x2 = float(self.ft(fee2) or 0) * (1 if d2.text == ar("عليه") else -1)
+                fee_value = self.to_usd(x1, cur1.text, er) + self.to_usd(x2, cur2.text, er)
+                value = v1 - v2 + fee_value
+                profit_preview.text = ar(f"ربح التحويل التقديري: {value:+,.2f} USD")
+                return value
+            except (TypeError, ValueError):
+                profit_preview.text = ar("أدخل المبالغ لحساب الربح")
+                return None
+
+        for widget in (amt1, amt2, fee1, fee2):
+            widget.bind(text=lambda *_: calc_customer_transfer_profit())
+        for widget in (cur1, cur2, d1, d2):
+            widget.bind(text=lambda *_: calc_customer_transfer_profit())
 
         if editing:
             amt1.text = str(old[2])
@@ -1378,6 +1418,7 @@ class BoodesApp(App):
             fee1.text = str(old[6] or 0)
             fee2.text = str(old[8] or 0)
             note.set_raw_text(old[10] or "")
+        calc_customer_transfer_profit()
 
         box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(5))
         box.add_widget(self.label(
@@ -1391,6 +1432,7 @@ class BoodesApp(App):
             self.label("مبلغ المستفيد", 13, DARK, dp(24)), amt2, cur2,
             self.label("أجور المحوّل", 13, DARK, dp(24)), fee1, d1,
             self.label("أجور المستفيد", 13, DARK, dp(24)), fee2, d2,
+            profit_preview,
             self.label("ملاحظات", 13, DARK, dp(24)), note,
         ]
         scroll = ScrollView(do_scroll_x=False)
@@ -1420,18 +1462,29 @@ class BoodesApp(App):
                 self.message("تحقق من المبالغ")
                 return
             nv = self.ft(note).strip()
+            if (cur1.text == "EUR" or cur2.text == "EUR") and not eur_rate_used:
+                self.message("احفظ سعر اليورو الأساس أولاً قبل تحويل مبلغ باليورو")
+                return
+            er = eur_rate_used or 1.0
+            direction1 = dir_map.get(d1.text, "عليه")
+            direction2 = dir_map.get(d2.text, "عليه")
+            fee1_signed = f1 if direction1 == "عليه" else -f1
+            fee2_signed = f2 if direction2 == "عليه" else -f2
+            profit_value = (self.to_usd(a1, cur1.text, er)
+                            - self.to_usd(a2, cur2.text, er)
+                            + self.to_usd(fee1_signed, cur1.text, er)
+                            + self.to_usd(fee2_signed, cur2.text, er))
             db2 = self.connect()
             values = (
                 id1, id2, a1, cur1.text, a2, cur2.text,
-                f1, dir_map.get(d1.text, "عليه"),
-                f2, dir_map.get(d2.text, "عليه"), nv,
+                f1, direction1, f2, direction2, nv, profit_value, eur_rate_used,
             )
             if editing:
                 db2.execute("""
                     UPDATE transfers
                     SET customer1=?, customer2=?, amount1=?, currency1=?,
                         amount2=?, currency2=?, fee1=?, fee1_direction=?,
-                        fee2=?, fee2_direction=?, note=?
+                        fee2=?, fee2_direction=?, note=?, profit_usd=?, eur_rate_used=?
                     WHERE id=?
                 """, values + (transfer_id,))
             else:
@@ -1439,8 +1492,8 @@ class BoodesApp(App):
                     INSERT INTO transfers
                         (customer1, customer2, amount1, currency1,
                          amount2, currency2, fee1, fee1_direction,
-                         fee2, fee2_direction, note, created_at)
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         fee2, fee2_direction, note, profit_usd, eur_rate_used, created_at)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, values + (now_text(),))
             db2.commit()
             db2.close()
@@ -1486,7 +1539,8 @@ class BoodesApp(App):
         row = db.execute("""
             SELECT c1.name, c2.name, t.amount1, t.currency1,
                    t.amount2, t.currency2, t.fee1, t.fee1_direction,
-                   t.fee2, t.fee2_direction, t.note, t.created_at
+                   t.fee2, t.fee2_direction, t.note, t.created_at,
+                   t.profit_usd, t.eur_rate_used
             FROM transfers t
             LEFT JOIN customers c1 ON c1.id = t.customer1
             LEFT JOIN customers c2 ON c2.id = t.customer2
@@ -1496,12 +1550,15 @@ class BoodesApp(App):
         if not row:
             self.message("غير موجود")
             return
-        n1, n2, a1, cur1, a2, cur2, f1, d1, f2, d2, note, date = row
+        n1, n2, a1, cur1, a2, cur2, f1, d1, f2, d2, note, date, profit_usd, rate_used = row
 
         box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(6))
         box.add_widget(self.label("تفاصيل التحويل", 19, NAVY, dp(34)))
         box.add_widget(self.label(f"من: {n1} — {a1:,.2f} {cur1}", 15, DARK, dp(30)))
         box.add_widget(self.label(f"إلى: {n2} — {a2:,.2f} {cur2}", 15, DARK, dp(30)))
+        box.add_widget(self.label(f"ربح التحويل: {profit_usd or 0:+,.2f} USD", 15, GREEN if (profit_usd or 0) >= 0 else RED, dp(30)))
+        if rate_used:
+            box.add_widget(self.label(f"سعر اليورو المستخدم: {rate_used:.6f}", 12, GRAY, dp(24)))
         if f1 or f2:
             box.add_widget(self.label(
                 f"أجور المحوّل: {f1} ({d1}) | أجور المستفيد: {f2} ({d2})",
@@ -1605,7 +1662,7 @@ class BoodesApp(App):
             db = self.connect()
             old = db.execute("""
                 SELECT sender_id, sender_amount, sender_currency,
-                       cash_amount, cash_currency, fee, beneficiary_name, note, status
+                       cash_amount, cash_currency, fee, beneficiary_name, note, status, eur_rate_used
                 FROM internal_transfers WHERE id=?
             """, (transfer_id,)).fetchone()
             db.close()
@@ -1635,6 +1692,30 @@ class BoodesApp(App):
         cash_currency = self.currency_spinner(old[4] if editing else "USD")
         fee = self.input_field("أجور (تُضاف لدين المرسل)", True)
         note = self.input_field("ملاحظات")
+        eur_rate_used = (old[9] if editing and old[9] else self.get_base_eur_rate())
+        profit_preview = self.label("الربح التقديري: —", 13, GREEN, dp(34))
+
+        def calc_internal_profit():
+            try:
+                if (sender_currency.text == "EUR" or cash_currency.text == "EUR") and not eur_rate_used:
+                    profit_preview.text = ar("احفظ سعر اليورو الأساس أولاً لحساب الربح")
+                    return None
+                er = eur_rate_used or 1.0
+                sa_v = self.to_usd(float(self.ft(sender_amount)), sender_currency.text, er)
+                ca_v = self.to_usd(float(self.ft(cash_amount)), cash_currency.text, er)
+                fee_v = self.to_usd(float(self.ft(fee) or 0), sender_currency.text, er)
+                value = sa_v - ca_v + fee_v
+                profit_preview.text = ar(f"ربح الحوالة التقديري: {value:+,.2f} USD")
+                return value
+            except (TypeError, ValueError):
+                profit_preview.text = ar("أدخل المبالغ لحساب الربح")
+                return None
+
+        for widget in (sender_amount, cash_amount, fee):
+            widget.bind(text=lambda *_: calc_internal_profit())
+        sender.bind(text=lambda *_: calc_internal_profit())
+        sender_currency.bind(text=lambda *_: calc_internal_profit())
+        cash_currency.bind(text=lambda *_: calc_internal_profit())
 
         if editing:
             sender_amount.text = str(old[1])
@@ -1642,6 +1723,7 @@ class BoodesApp(App):
             fee.text = str(old[5] or 0)
             beneficiary.set_raw_text(old[6] or "")
             note.set_raw_text(old[7] or "")
+        calc_internal_profit()
 
         box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(5))
         box.add_widget(self.label(
@@ -1660,6 +1742,7 @@ class BoodesApp(App):
             self.label("مبلغ التسليم الفعلي للمستفيد", 13, DARK, dp(24)),
             cash_amount, cash_currency,
             self.label("أجور (تُضاف لدين المرسل)", 13, DARK, dp(24)), fee,
+            profit_preview,
             self.label("ملاحظات", 13, DARK, dp(24)), note,
         ]
         scroll = ScrollView(do_scroll_x=False)
@@ -1679,7 +1762,7 @@ class BoodesApp(App):
             try:
                 sa = float(sender_amount.text)
                 ca = float(cash_amount.text)
-                f = float(fee.text or 0)
+                f = float(self.ft(fee) or 0)
                 if (sid is None or not ben or sa <= 0 or ca <= 0 or f < 0
                         or sender_currency.text not in CURRENCIES
                         or cash_currency.text not in CURRENCIES):
@@ -1687,14 +1770,22 @@ class BoodesApp(App):
             except ValueError:
                 self.message("تحقق من البيانات")
                 return
+            if (sender_currency.text == "EUR" or cash_currency.text == "EUR") and not eur_rate_used:
+                self.message("احفظ سعر اليورو الأساس أولاً قبل تسجيل حوالة باليورو")
+                return
+            er = eur_rate_used or 1.0
+            profit_value = (self.to_usd(sa, sender_currency.text, er)
+                            - self.to_usd(ca, cash_currency.text, er)
+                            + self.to_usd(f, sender_currency.text, er))
             db2 = self.connect()
             values = (sid, sa, sender_currency.text, ca, cash_currency.text,
-                      f, ben, nv)
+                      f, ben, nv, profit_value, eur_rate_used)
             if editing:
                 db2.execute("""
                     UPDATE internal_transfers
                     SET sender_id=?, sender_amount=?, sender_currency=?,
-                        cash_amount=?, cash_currency=?, fee=?, beneficiary_name=?, note=?
+                        cash_amount=?, cash_currency=?, fee=?, beneficiary_name=?, note=?,
+                        profit_usd=?, eur_rate_used=?
                     WHERE id=?
                 """, values + (transfer_id,))
             else:
@@ -1702,8 +1793,8 @@ class BoodesApp(App):
                     INSERT INTO internal_transfers
                         (sender_id, sender_amount, sender_currency,
                          cash_amount, cash_currency, fee, beneficiary_name,
-                         note, status, created_at)
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                         note, profit_usd, eur_rate_used, status, created_at)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
                 """, values + (now_text(),))
             db2.commit()
             db2.close()
@@ -1721,7 +1812,7 @@ class BoodesApp(App):
         db = self.connect()
         row = db.execute("""
             SELECT c.name, i.sender_amount, i.sender_currency,
-                   i.cash_amount, i.cash_currency, i.fee,
+                   i.cash_amount, i.cash_currency, i.fee, i.profit_usd, i.eur_rate_used,
                    i.beneficiary_name, i.note, i.status, i.created_at, i.delivered_at
             FROM internal_transfers i
             JOIN customers c ON c.id = i.sender_id
@@ -1731,7 +1822,7 @@ class BoodesApp(App):
         if not row:
             self.message("غير موجودة")
             return
-        name, sa, sc, ca, cc, fee, ben, note, status, date, delivered_at = row
+        name, sa, sc, ca, cc, fee, profit_usd, rate_used, ben, note, status, date, delivered_at = row
 
         box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(6))
         box.add_widget(self.label("تفاصيل الحوالة", 19, NAVY, dp(34)))
@@ -1741,6 +1832,9 @@ class BoodesApp(App):
         box.add_widget(self.label(f"مبلغ التسليم للمستفيد: {ca:,.2f} {cc}", 15, DARK, dp(28)))
         box.add_widget(self.label(f"أجور: {fee:,.2f} {sc}", 13, DARK, dp(26)))
         box.add_widget(self.label(f"إجمالي على المرسل: {sa + fee:,.2f} {sc}", 15, BLUE, dp(28)))
+        box.add_widget(self.label(f"ربح الحوالة: {profit_usd or 0:+,.2f} USD", 15, GREEN if (profit_usd or 0) >= 0 else RED, dp(30)))
+        if rate_used:
+            box.add_widget(self.label(f"سعر اليورو المستخدم: {rate_used:.6f}", 12, GRAY, dp(24)))
         box.add_widget(self.label(
             "الحالة: " + ("مسلّمة" if status == "delivered" else "معلّقة"),
             14, GREEN if status == "delivered" else ORANGE, dp(28),
@@ -1804,10 +1898,8 @@ class BoodesApp(App):
 
         if status == "pending":
             box.add_widget(self.button("تأكيد التسليم", do_deliver, GREEN, WHITE, dp(48)))
-        else:
-            box.add_widget(self.label("الحوالة مسلّمة — أثرها النقدي يُحتسب تلقائياً", 12, ORANGE, dp(36)))
-        box.add_widget(self.button("تعديل الحوالة", do_edit, height=dp(44)))
-        box.add_widget(self.button("حذف الحوالة", do_delete, RED, WHITE, dp(44)))
+        box.add_widget(self.button("تعديل", do_edit, height=dp(44)))
+        box.add_widget(self.button("حذف", do_delete, RED, WHITE, dp(44)))
 
         holder["p"] = self.popup(box, 0.85)
 
@@ -1866,8 +1958,9 @@ class BoodesApp(App):
 
     def local_cashbox_totals(self, currency, conn=None):
         d = self.local_cashbox_breakdown(currency, conn)
-        received = d["rp_in"] + d["ex_in"] + d["ed_in"]
-        paid = d["rp_out"] + d["ex_out"] + d["ed_out"] + d["internal_out"]
+        received = d["rp_in"] + d["ex_in"] + d["ed_in"] + d["man_in"]
+        paid = (d["rp_out"] + d["ex_out"] + d["ed_out"]
+                + d["man_out"] + d["internal_out"])
         return received, paid
 
     def local_cashbox_page(self, instance=None):
@@ -1880,19 +1973,61 @@ class BoodesApp(App):
         db = self.connect()
         for cur in CURRENCIES:
             d = self.local_cashbox_breakdown(cur, db)
-            net = (d["rp_in"] + d["ex_in"] + d["ed_in"]
-                   - d["rp_out"] - d["ex_out"] - d["ed_out"] - d["internal_out"])
+            net = ((d["rp_in"] + d["ex_in"] + d["ed_in"] + d["man_in"])
+                   - (d["rp_out"] + d["ex_out"] + d["ed_out"]
+                      + d["man_out"] + d["internal_out"]))
             text = (f"{cur}\n"
-                    f"الرصيد النقدي الفعلي: {net:+,.2f}\n"
-                    f"سندات قبض: +{d['rp_in']:,.2f}\n"
-                    f"سندات دفع: -{d['rp_out']:,.2f}\n"
-                    f"صرافة داخلة: +{d['ex_in']:,.2f}\n"
-                    f"صرافة خارجة: -{d['ex_out']:,.2f}\n"
+                    f"الرصيد: {net:+,.2f}\n"
+                    f"سندات: +{d['rp_in']:,.0f} / -{d['rp_out']:,.0f}\n"
+                    f"صرافة: +{d['ex_in']:,.0f} / -{d['ex_out']:,.0f}\n"
+                    f"يدوي: +{d['man_in']:,.0f} / -{d['man_out']:,.0f}\n"
                     f"حوالات مسلّمة: -{d['internal_out']:,.2f}")
-            items.add_widget(self.label(text, 12, GREEN if net >= 0 else RED, dp(150)))
+            items.add_widget(self.label(
+                text, 12, GREEN if net >= 0 else RED, dp(140)
+            ))
         db.close()
         self.root_box.add_widget(scroll)
 
+        actions = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(6))
+        actions.add_widget(self.button(
+            "قبض يدوي", lambda x: self.local_cashbox_form("in"),
+            GREEN, WHITE, dp(48),
+        ))
+        actions.add_widget(self.button(
+            "دفع يدوي", lambda x: self.local_cashbox_form("out"),
+            RED, WHITE, dp(48),
+        ))
+        self.root_box.add_widget(actions)
+
+        self.root_box.add_widget(self.label("السجل اليدوي", 16, NAVY, dp(30)))
+
+        scroll2, items2 = self.make_scroll()
+        db = self.connect()
+        rows = db.execute("""
+            SELECT id, kind, amount, currency, source, note, created_at
+            FROM local_cashbox ORDER BY id DESC
+        """).fetchall()
+        db.close()
+
+        if not rows:
+            items2.add_widget(self.label(
+                "لا توجد حركات يدوية — أضف رأس مالك", 13, GRAY, dp(52)
+            ))
+        for lid, kind, amount, currency, source, note, date in rows:
+            sign = "+" if kind == "in" else "−"
+            color = GREEN if kind == "in" else RED
+            k = "قبض" if kind == "in" else "دفع"
+            text = f"{k} | {sign}{amount:,.2f} {currency}"
+            if source:
+                text = f"{source}\n{text}"
+            text += f"\n{date}"
+            if note:
+                text += " | " + note
+            items2.add_widget(self.button(
+                text, lambda x, l=lid: self.local_cashbox_details(l),
+                WHITE, color, dp(76),
+            ))
+        self.root_box.add_widget(scroll2)
 
     def local_cashbox_form(self, kind, lid=None):
         editing = lid is not None
@@ -2018,49 +2153,75 @@ class BoodesApp(App):
     def base_cashbox(self, instance=None):
         self.page("الصندوق الأساس")
         db = self.connect()
-        rate_row = db.execute(
-            "SELECT eur_usd FROM valuation_runs ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        eur_usd = float(rate_row[0]) if rate_row and rate_row[0] else None
+        rate = self.get_base_eur_rate(db)
         customers = db.execute("SELECT id, name FROM customers").fetchall()
-
-        def usd(amount, currency):
-            if currency == "USD":
-                return amount
-            if currency == "EUR" and eur_usd is not None:
-                return amount * eur_usd
-            return None
-
-        customer_usd = 0.0
-        cash_usd = 0.0
+        local_usd = 0.0
+        customers_usd = 0.0
+        missing_rate = False
         for cur in CURRENCIES:
-            c_total = sum(self.balance(cid, cur, db) for cid, _ in customers)
-            received, paid = self.local_cashbox_totals(cur, db)
-            c_usd = usd(c_total, cur)
-            l_usd = usd(received - paid, cur)
-            if c_usd is not None:
-                customer_usd += c_usd
-            if l_usd is not None:
-                cash_usd += l_usd
+            rec, paid = self.local_cashbox_totals(cur, db)
+            customer_total = sum(self.balance(cid, cur, db) for cid, _ in customers)
+            if cur == "EUR" and rate is None:
+                missing_rate = True
+                continue
+            factor = 1.0 if cur == "USD" else rate
+            local_usd += (rec - paid) * factor
+            customers_usd += customer_total * factor
+        db.close()
 
-        scroll, items = self.make_scroll()
-        items.add_widget(self.label("القيمة الإجمالية بالدولار الأمريكي", 16, NAVY, dp(36)))
-        if eur_usd is None:
-            items.add_widget(self.label(
-                "تنبيه: لم يُسجّل سعر اليورو بعد. افتح تقويم العملات واحفظ السعر أولاً.",
-                13, RED, dp(58),
+        self.root_box.add_widget(self.label(
+            "القيمة الإجمالية بالدولار الأمريكي", 17, NAVY, dp(42)
+        ))
+        if rate is None:
+            self.root_box.add_widget(self.label(
+                "تنبيه: لم يُسجّل سعر اليورو الأساس بعد. أدخل السعر واحفظه أولاً.",
+                13, RED, dp(54),
             ))
         else:
-            items.add_widget(self.label(f"سعر التحويل: 1 EUR = {eur_usd:.5f} USD", 13, GRAY, dp(32)))
-            total = customer_usd + cash_usd
-            items.add_widget(self.label(f"إجمالي الصندوق الأساس: {total:+,.2f} USD", 22,
-                                        GREEN if total >= 0 else RED, dp(60)))
-            items.add_widget(self.label(f"صافي أرصدة العملاء: {customer_usd:+,.2f} USD", 14, BLUE, dp(38)))
-            items.add_widget(self.label(f"النقد في الصندوق المحلي: {cash_usd:+,.2f} USD", 14, BLUE, dp(38)))
-        db.close()
-        self.root_box.add_widget(scroll)
-        self.root_box.add_widget(self.button("فحص البيانات المسجلة", self.debug_data, ORANGE, WHITE, dp(46)))
-        self.root_box.add_widget(self.button("تقويم العملات وتحديث سعر اليورو", self.valuation_page, BLUE, WHITE, dp(46)))
+            total = local_usd + customers_usd
+            self.root_box.add_widget(self.label(
+                f"الإجمالي: {total:+,.2f} USD", 24, GREEN if total >= 0 else RED, dp(64)
+            ))
+            self.root_box.add_widget(self.label(
+                f"أرصدة العملاء: {customers_usd:+,.2f} USD\nالصندوق المحلي: {local_usd:+,.2f} USD",
+                13, DARK, dp(62),
+            ))
+            self.root_box.add_widget(self.label(
+                f"سعر الأساس المحفوظ: 1 EUR = {rate:.6f} USD", 13, BLUE, dp(34)
+            ))
+
+        rate_input = self.input_field("سعر اليورو الأساس مقابل الدولار", True)
+        if rate is not None:
+            rate_input.text = str(rate)
+        self.root_box.add_widget(self.label(
+            "سعر اليورو الأساس (مستقل عن تقويم العملات)", 13, DARK, dp(30)
+        ))
+        self.root_box.add_widget(rate_input)
+
+        def save_rate(btn):
+            try:
+                value = float(self.ft(rate_input).replace(",", "."))
+                if value <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                self.message("أدخل سعر يورو صحيحاً أكبر من صفر")
+                return
+            db2 = self.connect()
+            db2.execute("INSERT OR REPLACE INTO app_settings(key, value) VALUES('base_eur_usd', ?)", (str(value),))
+            db2.commit()
+            db2.close()
+            self.base_cashbox()
+            self.message("تم حفظ سعر اليورو الأساس")
+
+        self.root_box.add_widget(self.button(
+            "حفظ سعر اليورو الأساس", save_rate, GREEN, WHITE, dp(48)
+        ))
+        self.root_box.add_widget(self.button(
+            "فحص البيانات المسجلة", self.debug_data, ORANGE, WHITE, dp(46)
+        ))
+        self.root_box.add_widget(self.button(
+            "تقويم العملات", self.valuation_page, BLUE, WHITE, dp(46)
+        ))
 
     # ========================================
     # فحص البيانات
@@ -2288,38 +2449,36 @@ class BoodesApp(App):
                 12, GREEN if base >= 0 else RED, dp(68),
             ))
 
-        items.add_widget(self.label("الأرباح", 17, NAVY, dp(32)))
-        exchange_profit = db.execute(
+        items.add_widget(self.label("أرباح الصرافة", 17, NAVY, dp(32)))
+        total_profit = db.execute(
             "SELECT COALESCE(SUM(profit_usd), 0) FROM exchanges"
         ).fetchone()[0] or 0
         count_ex = db.execute("SELECT COUNT(*) FROM exchanges").fetchone()[0]
-        rate_row = db.execute("SELECT eur_usd FROM valuation_runs ORDER BY id DESC LIMIT 1").fetchone()
-        eur_rate = float(rate_row[0]) if rate_row and rate_row[0] else None
-        fee_rows = db.execute("""
-            SELECT sender_currency, COALESCE(SUM(fee), 0)
-            FROM internal_transfers GROUP BY sender_currency
-        """).fetchall()
-        fees_usd = 0.0
-        fees_known = True
-        for fee_currency, fee_amount in fee_rows:
-            if fee_currency == "USD":
-                fees_usd += fee_amount
-            elif fee_currency == "EUR" and eur_rate is not None:
-                fees_usd += fee_amount * eur_rate
-            elif fee_amount:
-                fees_known = False
-        total_profit = exchange_profit + fees_usd
         items.add_widget(self.label(
-            f"ربح الصرافة: {exchange_profit:+,.2f} USD ({count_ex} عملية)",
-            14, GREEN if exchange_profit >= 0 else RED, dp(40),
+            f"ربح الصرافة: {total_profit:+,.2f} USD  ({count_ex} عملية)",
+            14, GREEN if total_profit >= 0 else RED, dp(42),
         ))
-        items.add_widget(self.label(f"أجور الحوالات: {fees_usd:+,.2f} USD", 14, BLUE, dp(38)))
+        internal_profit = db.execute(
+            "SELECT COALESCE(SUM(profit_usd), 0) FROM internal_transfers"
+        ).fetchone()[0] or 0
+        internal_count = db.execute("SELECT COUNT(*) FROM internal_transfers").fetchone()[0]
         items.add_widget(self.label(
-            f"إجمالي الأرباح المحسوبة: {total_profit:+,.2f} USD",
-            16, GREEN if total_profit >= 0 else RED, dp(44),
+            f"ربح الحوالات الداخلية: {internal_profit:+,.2f} USD ({internal_count} حوالة)",
+            14, GREEN if internal_profit >= 0 else RED, dp(42),
         ))
-        if not fees_known:
-            items.add_widget(self.label("بعض أجور EUR لم تُحوّل لغياب سعر يورو محفوظ.", 11, ORANGE, dp(34)))
+        customer_transfer_profit = db.execute(
+            "SELECT COALESCE(SUM(profit_usd), 0) FROM transfers"
+        ).fetchone()[0] or 0
+        customer_transfer_count = db.execute("SELECT COUNT(*) FROM transfers").fetchone()[0]
+        items.add_widget(self.label(
+            f"ربح التحويل بين العملاء: {customer_transfer_profit:+,.2f} USD ({customer_transfer_count} عملية)",
+            14, GREEN if customer_transfer_profit >= 0 else RED, dp(42),
+        ))
+        all_profit = total_profit + internal_profit + customer_transfer_profit
+        items.add_widget(self.label(
+            f"إجمالي الأرباح: {all_profit:+,.2f} USD",
+            17, GREEN if all_profit >= 0 else RED, dp(48),
+        ))
 
         db.close()
         self.root_box.add_widget(scroll)
