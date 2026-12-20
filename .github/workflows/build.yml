@@ -1,4 +1,3 @@
-
 name: Build Boodes APK
 
 on:
@@ -8,7 +7,7 @@ on:
       - main
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -160,16 +159,25 @@ jobs:
 
           echo "APK verification completed."
 
-      - name: Upload APK
+      - name: Publish APK Directly
         if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Boodes-APK
-          path: |
-            bin/*.apk
-            apk-sha256.txt
-            apk-info.txt
-          if-no-files-found: error
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+
+          APK=$(find bin -maxdepth 1 -name "*.apk" | head -n 1)
+
+          if [ -z "$APK" ]; then
+            echo "ERROR: APK not found"
+            exit 1
+          fi
+
+          TAG="boodes-build-${GITHUB_RUN_NUMBER}"
+
+          gh release create "$TAG" "$APK" \
+            --title "Boodes APK Build ${GITHUB_RUN_NUMBER}" \
+            --notes "Automatically built Boodes Android APK."
 
       - name: Upload Build Logs
         if: always()
